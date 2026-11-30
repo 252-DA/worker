@@ -95,8 +95,8 @@ def make_use_case(publisher=None, tts_side_effect=(3.5, 4.2)):
         Path(kwargs["output_path"]).write_bytes(b"manim")
         return kwargs["output_path"]
 
-    manim_generator = MagicMock()
-    manim_generator.generate = AsyncMock(side_effect=fake_manim)
+    diagram_generator = MagicMock()
+    diagram_generator.generate = AsyncMock(side_effect=fake_manim)
     publisher = publisher if publisher is not None else RecordingResultPublisher()
     use_case = RenderMicroContentVideoUseCase(
         result_publisher=publisher,
@@ -104,7 +104,7 @@ def make_use_case(publisher=None, tts_side_effect=(3.5, 4.2)):
         tts_client=tts_client,
         slide_generator=slide_gen,
         video_composer=video_composer,
-        manim_generator=manim_generator,
+        diagram_generator=diagram_generator,
     )
     return SimpleNamespace(
         use_case=use_case,
@@ -113,7 +113,7 @@ def make_use_case(publisher=None, tts_side_effect=(3.5, 4.2)):
         tts_client=tts_client,
         slide_gen=slide_gen,
         video_composer=video_composer,
-        manim_generator=manim_generator,
+        diagram_generator=diagram_generator,
     )
 
 
@@ -422,6 +422,7 @@ async def test_edge_tts_strict_failure_without_opt_in(tmp_path, monkeypatch):
     from worker.services.video.tts_client import EdgeTtsClient
 
     monkeypatch.delenv("MICRO_CONTENT_ALLOW_MOCK_TTS", raising=False)
+    monkeypatch.delenv("MICRO_CONTENT_GOOGLE_TTS_FALLBACK", raising=False)
     fake_edge = SimpleNamespace(
         Communicate=MagicMock(side_effect=RuntimeError("network unreachable"))
     )
@@ -441,6 +442,7 @@ async def test_edge_tts_allows_fallback_only_with_env_flag(tmp_path, monkeypatch
     from worker.services.video.tts_client import EdgeTtsClient
 
     monkeypatch.setenv("MICRO_CONTENT_ALLOW_MOCK_TTS", "true")
+    monkeypatch.delenv("MICRO_CONTENT_GOOGLE_TTS_FALLBACK", raising=False)
     fake_edge = SimpleNamespace(
         Communicate=MagicMock(side_effect=RuntimeError("network unreachable"))
     )
@@ -577,7 +579,7 @@ async def test_render_manim_scene_uses_animation_instead_of_slide():
 
     assert result.is_ok()
     t.slide_gen.generate_slide_states.assert_not_called()
-    call = t.manim_generator.generate.await_args.kwargs
+    call = t.diagram_generator.generate.await_args.kwargs
     assert call["visual"].diagram == "flow"
     assert call["visual"].items == ("RDD nguồn", "Transformation", "Action")
     assert call["duration_seconds"] == pytest.approx(4.4)
@@ -614,7 +616,7 @@ async def test_invalid_manim_spec_is_permanent_render_error(visual):
     assert result.is_err()
     assert isinstance(result.error, InvalidRenderRequest)
     t.tts_client.synthesize.assert_not_awaited()
-    t.manim_generator.generate.assert_not_awaited()
+    t.diagram_generator.generate.assert_not_awaited()
 
 
 def test_video_composer_accepts_manim_movie():
@@ -642,7 +644,7 @@ def test_video_composer_accepts_manim_movie():
 async def test_manim_generator_invokes_cli_with_validated_json(tmp_path, monkeypatch):
     import json
 
-    from worker.services.video import manim_generator as module
+    from worker.services.video import diagram_generator as module
 
     monkeypatch.setattr(module.importlib.util, "find_spec", lambda name: object())
     captured = {}
@@ -666,7 +668,7 @@ async def test_manim_generator_invokes_cli_with_validated_json(tmp_path, monkeyp
 
     monkeypatch.setattr(module.asyncio, "create_subprocess_exec", fake_exec)
     output = tmp_path / "diagram.mp4"
-    result = await module.ManimGenerator().generate(
+    result = await module.ManimDiagramGenerator().generate(
         visual=module.ManimVisual(diagram="array", items=("RDD 1", "RDD 2")),
         title="Mảng RDD",
         duration_seconds=4.4,

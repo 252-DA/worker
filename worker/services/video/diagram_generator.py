@@ -41,7 +41,7 @@ def parse_manim_visual(visual: Mapping[str, Any]) -> ManimVisual | None:
     return ManimVisual(diagram=cast(DiagramType, diagram), items=items)
 
 
-class ManimGenerator:
+class ManimDiagramGenerator:
     async def generate(
         self,
         *,

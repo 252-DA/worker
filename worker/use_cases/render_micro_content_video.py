@@ -21,7 +21,8 @@ from document_chunk.shared.logger import get_logger
 from document_chunk.shared.result import Err, Ok, Result
 
 from worker.reporters.micro_content_video import MicroContentVideoReporter, ResultPublisher
-from worker.services.video.manim_generator import ManimGenerator, parse_manim_visual
+from worker.services.manim_generator import ManimGenerationRequest, ManimGenerator
+from worker.services.video.diagram_generator import ManimDiagramGenerator, parse_manim_visual
 from worker.services.video.micro_content_subtitles import (
     SubtitleCue,
     build_webvtt_and_timeline,
@@ -66,6 +67,9 @@ class RenderMicroContentVideoResponse:
     vtt_object_key: str | None = None
     transcript_text: str | None = None
     scene_timeline: list[dict[str, Any]] | None = None
+    fallback_used: bool = False
+    fallback_reason: str | None = None
+    fallbacks: list[dict[str, Any]] | None = None
 
 
 def video_object_key(course_id: str, micro_content_id: str, render_id: str) -> str:
@@ -131,6 +135,7 @@ class RenderMicroContentVideoUseCase:
         slide_generator: SlideGenerator | None = None,
         video_composer: VideoComposer | None = None,
         manim_generator: ManimGenerator | None = None,
+        diagram_generator: ManimDiagramGenerator | None = None,
     ) -> None:
         self.result_publisher = result_publisher
         self._report = MicroContentVideoReporter(result_publisher)
@@ -138,7 +143,10 @@ class RenderMicroContentVideoUseCase:
         self.tts_client = tts_client or get_default_tts_client()
         self.slide_generator = slide_generator or SlideGenerator()
         self.video_composer = video_composer or VideoComposer()
-        self.manim_generator = manim_generator or ManimGenerator()
+        # Sơ đồ flow/array/stack từ ``scene.visual``.
+        self.diagram_generator = diagram_generator or ManimDiagramGenerator()
+        # Clip Manim theo ``scene.visual_mode``; None thì lùi về slide.
+        self.manim_generator = manim_generator
 
     async def execute(
         self, request: RenderMicroContentVideoRequest
@@ -158,6 +166,7 @@ class RenderMicroContentVideoUseCase:
                 scene_media_list: list[SceneMedia] = []
                 scene_cues: list[list[SubtitleCue]] = []
                 speech_durations_ms: list[int] = []
+                fallbacks: list[dict[str, Any]] = []
                 total_scenes = len(scenes)
                 use_cue_tts = inspect.iscoroutinefunction(
                     getattr(type(self.tts_client), "synthesize_with_cues", None)
@@ -196,6 +205,18 @@ class RenderMicroContentVideoUseCase:
                     slide_page = _scene_slide_page(scene)
                     raw_visual = scene.get("visual")
                     visual = raw_visual if isinstance(raw_visual, dict) else {}
+                    visual_mode = str(scene.get("visual_mode") or "SLIDE_STATIC").upper()
+                    custom_clip_path = scene.get("video_clip_path") or scene.get("manim_clip_path")
+                    manim_clip_key = scene.get("manim_clip_key")
+                    wants_clip = bool(
+                        visual_mode in ("MANIM", "MANIM_AUTO", "MANIM_TEMPLATE", "MANIM_CUSTOM")
+                        or custom_clip_path
+                        or manim_clip_key
+                    )
+                    if wants_clip and visual.get("type") == "manim":
+                        # Giảng viên chọn clip Manim cho cảnh: bỏ sơ đồ máy gợi ý, để
+                        # clip hỏng thì còn slide mà lùi về.
+                        visual = {}
                     visual_type = visual.get("type") or "auto"
                     try:
                         manim_visual = parse_manim_visual(visual)
@@ -266,7 +287,7 @@ class RenderMicroContentVideoUseCase:
 
                     animation_path: str | None = None
                     if manim_visual is not None:
-                        animation_path = await self.manim_generator.generate(
+                        animation_path = await self.diagram_generator.generate(
                             visual=manim_visual,
                             title=title,
                             duration_seconds=duration + 0.4,
@@ -279,6 +300,92 @@ class RenderMicroContentVideoUseCase:
                         if len(slide_state_paths) > 1
                         else ()
                     )
+
+                    manim_clip_path: str | None = None
+                    if wants_clip:
+                        candidate_clip: Path | None = None
+                        gen_error_detail: str | None = None
+                        gen_error_category: str | None = None
+                        gen_attempts: int = 0
+
+                        if custom_clip_path and os.path.exists(custom_clip_path):
+                            candidate_clip = Path(custom_clip_path)
+                        elif manim_clip_key:
+                            local_clip = Path(temp_dir) / f"manim_scene_{idx:02d}.mp4"
+                            try:
+                                dl_clip_res = self.file_storage.download(manim_clip_key, local_clip)
+                                if dl_clip_res.is_ok() and local_clip.exists():
+                                    candidate_clip = local_clip
+                                else:
+                                    logger.warning(
+                                        "render_micro_content_video.manim_download_failed",
+                                        key=manim_clip_key,
+                                        error=str(dl_clip_res.error) if dl_clip_res.is_err() else "missing file",
+                                    )
+                            except Exception as dl_err:
+                                logger.warning(
+                                    "render_micro_content_video.manim_download_error",
+                                    key=manim_clip_key,
+                                    error=str(dl_err),
+                                )
+                        elif (
+                            visual_mode in ("MANIM_AUTO", "MANIM_TEMPLATE", "MANIM_CUSTOM")
+                            and self.manim_generator is not None
+                        ):
+                            local_gen_clip = os.path.join(temp_dir, f"manim_gen_scene_{idx:02d}.mp4")
+                            gen_req = ManimGenerationRequest(
+                                title=title,
+                                narration=narration,
+                                bullets=[str(b) for b in bullets] if isinstance(bullets, list) else [],
+                                target_duration_seconds=duration,
+                                visual_mode=visual_mode,
+                                template_name=scene.get("manim_template"),
+                                template_params=scene.get("manim_params")
+                                if isinstance(scene.get("manim_params"), dict)
+                                else None,
+                                custom_source_code=scene.get("manim_source_code"),
+                            )
+                            gen_res = await self.manim_generator.generate_scene_clip(
+                                gen_req, local_gen_clip
+                            )
+                            gen_attempts = gen_res.attempts
+                            if gen_res.success and gen_res.clip_path and os.path.exists(gen_res.clip_path):
+                                candidate_clip = Path(gen_res.clip_path)
+                            else:
+                                gen_error_detail = gen_res.error
+                                gen_error_category = gen_res.error_category
+
+                        if candidate_clip and candidate_clip.exists():
+                            manim_clip_path = str(candidate_clip)
+                        else:
+                            if gen_error_detail:
+                                fallback_reason_item = (
+                                    f"Sinh Manim ({visual_mode}) thất bại sau {gen_attempts} lần "
+                                    f"[{gen_error_category or 'ERROR'}]: {gen_error_detail}; tự động lùi về slide tĩnh"
+                                )
+                            else:
+                                fallback_reason_item = (
+                                    f"Clip Manim '{custom_clip_path or manim_clip_key or visual_mode}' không khả dụng; tự động lùi về slide tĩnh"
+                                )
+                            logger.warning(
+                                "render_micro_content_video.fallback_to_slide",
+                                scene_index=idx,
+                                visual_mode=visual_mode,
+                                reason=fallback_reason_item,
+                            )
+                            fallback_entry: dict[str, Any] = {
+                                "scene_index": idx,
+                                "title": title,
+                                "requested_visual_mode": visual_mode,
+                                "fallback_mode": "SLIDE_STATIC",
+                                "reason": fallback_reason_item,
+                            }
+                            if gen_attempts:
+                                fallback_entry["manim_attempts"] = gen_attempts
+                            if gen_error_category:
+                                fallback_entry["error_category"] = gen_error_category
+                            fallbacks.append(fallback_entry)
+
                     scene_media_list.append(
                         SceneMedia(
                             slide_image_path=slide_img_path,
@@ -288,6 +395,7 @@ class RenderMicroContentVideoUseCase:
                             reveal_times_seconds=reveal_times,
                             motion=motion,
                             animation_path=animation_path,
+                            video_clip_path=manim_clip_path,
                         )
                     )
 
@@ -340,6 +448,9 @@ class RenderMicroContentVideoUseCase:
 
                 size_bytes = os.path.getsize(final_mp4_path)
 
+            fallback_used = len(fallbacks) > 0
+            fallback_reason = "; ".join(f["reason"] for f in fallbacks) if fallbacks else None
+
             response = RenderMicroContentVideoResponse(
                 micro_content_id=request.micro_content_id,
                 asset_id=request.asset_id,
@@ -350,6 +461,9 @@ class RenderMicroContentVideoUseCase:
                 vtt_object_key=vtt_key,
                 transcript_text=transcript_text,
                 scene_timeline=timeline,
+                fallback_used=fallback_used,
+                fallback_reason=fallback_reason,
+                fallbacks=fallbacks,
             )
             # Chỉ báo READY khi file đã nằm trên storage. Gửi lỗi thì nổi lên
             # thành Err: job gốc lỗi và BullMQ render lại, không hoàn tất khi

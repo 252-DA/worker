@@ -54,6 +54,12 @@ class MicroContentVideoReporter:
             payload["transcript_text"] = response.transcript_text
         if response.scene_timeline:
             payload["scene_timeline"] = response.scene_timeline
+        if response.fallback_used:
+            payload["fallback_used"] = True
+            if response.fallback_reason:
+                payload["fallback_reason"] = response.fallback_reason[:MAX_ERROR_CHARS]
+            if response.fallbacks:
+                payload["fallbacks"] = response.fallbacks
         return await self._publisher.publish(
             MICRO_CONTENT_VIDEO_RESULT,
             payload,

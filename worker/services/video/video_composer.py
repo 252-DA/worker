@@ -22,6 +22,8 @@ class SceneMedia:
     reveal_times_seconds: tuple[float, ...] = ()
     motion: Literal["none", "zoom_in"] = "zoom_in"
     animation_path: str | None = None
+    # Clip dựng sẵn (Manim theo visual_mode), thời lượng tự do nên được co giãn theo lời đọc.
+    video_clip_path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -134,6 +136,12 @@ class VideoComposer:
         """Render một cảnh, hiện dần bullet nếu có và khớp thời lượng hình với tiếng."""
         os.makedirs(os.path.dirname(output_clip_path), exist_ok=True)
         audio_duration = max(0.5, float(scene.duration_seconds or 0.0))
+        if scene.video_clip_path and os.path.exists(scene.video_clip_path):
+            cmd, clip_duration = await self._video_clip_command(
+                scene, scene.video_clip_path, audio_duration, output_clip_path
+            )
+            return await self._run_scene_command(cmd, output_clip_path, clip_duration)
+
         frames = max(13, math.ceil((audio_duration + 0.4) * self.fps))
         clip_duration = frames / float(self.fps)
         dur_str = f"{clip_duration:.3f}"
@@ -181,6 +189,11 @@ class VideoComposer:
             output_clip_path,
         ]
 
+        return await self._run_scene_command(cmd, output_clip_path, clip_duration)
+
+    async def _run_scene_command(
+        self, cmd: list[str], output_clip_path: str, clip_duration: float
+    ) -> float:
         logger.debug("video_composer.rendering_scene", cmd=" ".join(cmd))
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -193,6 +206,109 @@ class VideoComposer:
             logger.error("video_composer.scene_render_failed", error=err_msg)
             raise RuntimeError(f"FFmpeg scene render failed: {err_msg[:500]}")
         return await self._probe_duration(output_clip_path, clip_duration)
+
+    async def _video_clip_command(
+        self, scene: SceneMedia, clip_path: str, audio_duration: float, output_clip_path: str
+    ) -> tuple[list[str], float]:
+        """
+        Cảnh dùng clip Manim: tốc độ trong [0.75x, 1.35x], thiếu thì đóng băng khung
+        cuối, bỏ âm thanh gốc của clip. Kích thước, fps và âm thanh phải giống các
+        cảnh khác vì ``concat_clips`` ghép bằng ``-c:v copy``.
+        """
+        normalize_vf = (
+            f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease,"
+            f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2:color=0x0f172a,"
+            f"setsar=1,fps={self.fps},format=yuv420p"
+        )
+        # Nhánh Cảnh dùng Video Clip (Manim / Hoạt họa động)
+        raw_clip_dur = await self._probe_duration(clip_path, audio_duration)
+        raw_speed = raw_clip_dur / audio_duration if audio_duration > 0 else 1.0
+
+        # Khi lời đọc ngắn hơn quá nhiều so với hoạt họa (VD: cảnh mới thêm lời mẫu
+        # ~2.5s nhưng animation dài ~31s), giữ nguyên tốc độ tự nhiên 1.0x và kéo dài
+        # khung cảnh theo animation thay vì ép tốc độ hay cắt cụt mất phần hoạt họa.
+        if raw_speed > 2.0:
+            clamped_speed = 1.0
+        else:
+            # Ràng buộc điều chỉnh tốc độ trong khoảng an toàn [0.75x, 1.35x]
+            clamped_speed = max(0.75, min(1.35, raw_speed))
+        pts_factor = 1.0 / clamped_speed
+
+        # Tính thời lượng video sau khi co giãn tốc độ (duration_scaled = raw_clip_dur * pts_factor)
+        duration_scaled = raw_clip_dur * pts_factor
+        target_dur = max(audio_duration + 0.4, duration_scaled + 0.4)
+        frames = max(13, math.ceil(target_dur * self.fps))
+        clip_duration = frames / float(self.fps)
+        dur_str = f"{clip_duration:.2f}"
+        audio_filter = f"apad,atrim=0:{dur_str},asetpts=PTS-STARTPTS"
+
+        if duration_scaled > audio_duration + 0.05:
+            logger.info(
+                "video_composer.clip_longer_than_audio_extended",
+                clip_path=clip_path,
+                clip_duration=raw_clip_dur,
+                audio_duration=audio_duration,
+                raw_speed=round(raw_speed, 2),
+                clamped_speed=round(clamped_speed, 2),
+                final_duration=clip_duration,
+            )
+        elif raw_speed < 0.75:
+            logger.info(
+                "video_composer.clip_shorter_than_audio_frozen",
+                clip_path=clip_path,
+                clip_duration=raw_clip_dur,
+                audio_duration=audio_duration,
+                raw_speed=round(raw_speed, 2),
+                clamped_speed=0.75,
+            )
+
+        # Khớp tuyệt đối với thời lượng đích sau đệm an toàn (clip_duration) để tránh lệch WebVTT khi concat
+        pad_needed = max(0.0, clip_duration - duration_scaled)
+        tpad_filter = f",tpad=stop_mode=clone:stop_duration={pad_needed:.3f}" if pad_needed > 0.02 else ""
+
+        # setpts điều chỉnh tốc độ + tpad đóng băng frame cuối nếu thiếu + scale pad chuẩn
+        vf = f"setpts={pts_factor:.6f}*PTS{tpad_filter},{normalize_vf}"
+
+        cmd = [
+            self.ffmpeg_bin,
+            "-y",
+            "-i",
+            clip_path,
+            "-i",
+            scene.audio_path,
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-t",
+            dur_str,
+            "-vf",
+            vf,
+            "-af",
+            audio_filter,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "medium",
+            "-crf",
+            "19",
+            "-tune",
+            "animation",
+            "-pix_fmt",
+            "yuv420p",
+            "-r",
+            str(self.fps),
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            output_clip_path,
+        ]
+        return cmd, clip_duration
 
     async def _probe_duration(self, media_path: str, fallback: float) -> float:
         """Đo thời lượng thực tế của file media bằng ffprobe."""
