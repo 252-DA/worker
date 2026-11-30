@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tests.support import as_llm_client
+from tests.support import QuizLlm, as_llm_client
 
 from document_chunk.application.dto.generation_dto import GenerateCurriculumQuizRequest
 from document_chunk.application.services.answer_layout import (
@@ -56,20 +56,15 @@ def _curriculum(store, *, bloom_level):
     return store
 
 
-def _questions_json(n: int) -> str:
-    items = ",".join(
-        f'{{"question":"Câu {i}?","choices":["Đúng-{i}","B","C","D"],'
-        f'"correct_index":0,"explanation":"vì vậy","difficulty":"easy"}}'
+_SOURCE = "Rủi ro dự án được đánh giá theo xác suất và tác động."
+
+
+def _questions(n: int) -> dict:
+    return {"questions": [
+        {"question": f"Câu {i}?", "choices": [f"Đúng-{i}", "B", "C", "D"], "correct_index": 0,
+         "explanation": "vì vậy", "difficulty": "easy", "evidence_quote": _SOURCE}
         for i in range(n)
-    )
-    return f'{{"questions":[{items}]}}'
-
-
-def _all_supported(n: int) -> str:
-    items = ",".join(
-        f'{{"question_index":{i},"verdict":"supported","reason":"ok"}}' for i in range(n)
-    )
-    return f'{{"verdicts":[{items}]}}'
+    ]}
 
 
 @pytest.fixture
@@ -79,16 +74,14 @@ def store():
 
 @pytest.fixture
 def llm():
-    client = as_llm_client(MagicMock())
-    client.model_id = "gemini-test"
-    return client
+    return QuizLlm(model_id="gemini-test")
 
 
 def _run(store, llm, *, count=1, bloom_level=4, request_bloom=None):
     _curriculum(store, bloom_level=bloom_level)
-    llm.generate.side_effect = [Ok(_questions_json(count)), Ok(_all_supported(count))]
+    llm.batches = [_questions(count)]
     use_case = GenerateCurriculumQuizUseCase(
-        metadata_store=store, llm_client=llm, llm_provider="gemini",
+        metadata_store=store, llm_client=llm.mock, llm_provider="gemini",
     )
     return use_case.execute(GenerateCurriculumQuizRequest(
         course_id="course-001", target_kind="lo", target_code="L.O.1.1",
@@ -147,12 +140,12 @@ class TestUsageLogging:
     def test_tokens_reach_the_usage_row(self, store, llm):
         """ai_runtime/Gemini trả token; trước đây chúng bị log rồi bỏ đi."""
         _curriculum(store, bloom_level=4)
-        llm.generate_with_usage.side_effect = [
-            Ok((_questions_json(1), LLMUsage(prompt_tokens=120, completion_tokens=45))),
-            Ok((_all_supported(1), LLMUsage(prompt_tokens=80, completion_tokens=12))),
-        ]
+        llm = QuizLlm(model_id="gemini-test", batches=[_questions(1)], usage={
+            "generate": LLMUsage(prompt_tokens=120, completion_tokens=45),
+            "review": LLMUsage(prompt_tokens=80, completion_tokens=12),
+        })
         use_case = GenerateCurriculumQuizUseCase(
-            metadata_store=store, llm_client=llm, llm_provider="gemini",
+            metadata_store=store, llm_client=llm.mock, llm_provider="gemini",
         )
         assert use_case.execute(GenerateCurriculumQuizRequest(
             course_id="course-001", target_kind="lo", target_code="L.O.1.1", count=1,
@@ -161,7 +154,7 @@ class TestUsageLogging:
         by_use_case = {c.kwargs["use_case"]: c.kwargs for c in store.record_llm_usage.call_args_list}
         assert by_use_case["quiz_generation"]["prompt_tokens"] == 120
         assert by_use_case["quiz_generation"]["completion_tokens"] == 45
-        assert by_use_case["quiz_verification"]["prompt_tokens"] == 80
+        assert by_use_case["quiz_judge_review"]["prompt_tokens"] == 80
 
     def test_repair_call_is_also_billed(self):
         """Lần sửa JSON cũng tốn tiền nên không được nằm ngoài sổ chi phí."""
@@ -221,9 +214,7 @@ class TestDeterministicQuizId:
         ids = []
         for _ in range(2):
             store = MagicMock()
-            client = as_llm_client(MagicMock())
-            client.model_id = "gemini-test"
-            items = _run(store, client, count=2).unwrap().items
+            items = _run(store, QuizLlm(model_id="gemini-test"), count=2).unwrap().items
             ids.append([i.question_id for i in items])
         assert ids[0] == ids[1]
 

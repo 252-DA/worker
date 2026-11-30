@@ -208,6 +208,7 @@ class GenerateLessonCardsUseCase:
         llm_profile: str | None = None,
         verifier: LlmRole | None = None,
         max_verification_retries: int = 2,
+        regenerator: LlmRole | None = None,
     ) -> None:
         self._metadata_store = metadata_store
         self._context = LoContextLoader(
@@ -221,6 +222,8 @@ class GenerateLessonCardsUseCase:
         # Như quiz: người viết card và người chấm nên là hai model khác nhau.
         self._writer = LlmRole(client=llm_client, provider=llm_provider, profile=llm_profile)
         self._verifier = verifier or self._writer
+        # Sửa card bị loại dùng model của task quiz_regeneration (mặc định = writer).
+        self._regenerator = regenerator or self._writer
 
     def execute(
         self, request: GenerateLessonCardsRequest
@@ -467,7 +470,7 @@ class GenerateLessonCardsUseCase:
         started = time.monotonic()
         usage = _UsageAccumulator()
         result = generate_structured_payload(
-            llm_client=self._writer.client,
+            llm_client=self._regenerator.client,
             prompt=prompt.user,
             system=prompt.system,
             schema_model=_LessonCard,
@@ -475,7 +478,7 @@ class GenerateLessonCardsUseCase:
             on_usage=usage,
         )
         self._log_usage(
-            role=self._writer,
+            role=self._regenerator,
             use_case=prompt.name,
             status=_USAGE_OK if result.is_ok() else _USAGE_ERROR,
             latency_ms=int((time.monotonic() - started) * 1000),

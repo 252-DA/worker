@@ -15,7 +15,8 @@ from document_chunk.application.dto.generation_dto import GenerateCurriculumQuiz
 from document_chunk.domain.ports.llm_client import LLMUsage
 from document_chunk.shared.result import Err, Ok
 from tests.support import RecordingResultPublisher, as_llm_client
-from tests.unit.test_quizgen_phase0 import _all_supported, _curriculum, _questions_json
+from tests.support import QuizLlm
+from tests.unit.test_quizgen_phase0 import _curriculum, _questions
 from worker.adapters.ai_runtime_llm_client import AIRuntimeLLMClient
 from worker.config import WorkerSettings
 from worker.container.llm import build_llm_client, build_llm_client_for, build_model_registry
@@ -264,14 +265,14 @@ class TestCostFromCatalog:
 class TestQuizRolesUseTheirOwnModel:
     def _run(self, store, writer, judge):
         _curriculum(store, bloom_level=4)
-        writer.generate.side_effect = [Ok(_questions_json(1))]
-        judge.generate.side_effect = [Ok(_all_supported(1))]
+        writer.batches = [_questions(1)]
+        judge.keys = writer.keys  # giám khảo tự giải theo đáp án của câu writer viết
         use_case = GenerateCurriculumQuizUseCase(
             metadata_store=store,
-            llm_client=writer,
+            llm_client=writer.mock,
             llm_provider="deepseek",
             llm_profile="deepseek-chat",
-            verifier=LlmRole(client=judge, provider="gemini", profile="gemini-flash"),
+            verifier=LlmRole(client=judge.mock, provider="gemini", profile="gemini-flash"),
         )
         return use_case.execute(GenerateCurriculumQuizRequest(
             course_id="course-001", target_kind="lo", target_code="L.O.1.1", count=1,
@@ -279,22 +280,18 @@ class TestQuizRolesUseTheirOwnModel:
 
     @pytest.fixture
     def writer(self):
-        client = as_llm_client(MagicMock())
-        client.model_id = "deepseek-chat"
-        return client
+        return QuizLlm(model_id="deepseek-chat")
 
     @pytest.fixture
     def judge(self):
-        client = as_llm_client(MagicMock())
-        client.model_id = "gemini-3-flash-preview"
-        return client
+        return QuizLlm(model_id="gemini-3-flash-preview")
 
     def test_writer_writes_and_judge_judges(self, writer, judge):
         store = MagicMock()
         assert self._run(store, writer, judge).is_ok()
 
-        assert writer.generate.call_count == 1
-        assert judge.generate.call_count == 1
+        assert writer.calls == ["generate"]
+        assert judge.calls == ["solve", "solve", "review"]
 
     def test_each_usage_row_records_the_model_that_did_the_work(self, writer, judge):
         store = MagicMock()
@@ -305,7 +302,8 @@ class TestQuizRolesUseTheirOwnModel:
             for call in store.record_llm_usage.call_args_list
         }
         assert rows["quiz_generation"] == ("deepseek", "deepseek-chat")
-        assert rows["quiz_verification"] == ("gemini", "gemini-3-flash-preview")
+        assert rows["quiz_judge_solve"] == ("gemini", "gemini-3-flash-preview")
+        assert rows["quiz_judge_review"] == ("gemini", "gemini-3-flash-preview")
 
     def test_items_are_stamped_with_the_writer_model(self, writer, judge):
         store = MagicMock()
@@ -318,18 +316,20 @@ class TestQuizRolesUseTheirOwnModel:
     def test_without_a_verifier_role_one_model_does_both(self, writer):
         store = MagicMock()
         _curriculum(store, bloom_level=4)
-        writer.generate.side_effect = [Ok(_questions_json(1)), Ok(_all_supported(1))]
+        writer.batches = [_questions(1)]
         use_case = GenerateCurriculumQuizUseCase(
-            metadata_store=store, llm_client=writer, llm_provider="gemini",
+            metadata_store=store, llm_client=writer.mock, llm_provider="gemini",
         )
         result = use_case.execute(GenerateCurriculumQuizRequest(
             course_id="course-001", target_kind="lo", target_code="L.O.1.1", count=1,
         ))
 
         assert result.is_ok()
-        assert writer.generate.call_count == 2
+        assert writer.calls == ["generate", "solve", "solve", "review"]
         providers = {c.kwargs["provider"] for c in store.record_llm_usage.call_args_list}
         assert providers == {"gemini"}
+        evidence = result.unwrap().items[0].to_payload()["verification_evidence"]
+        assert evidence["judge_is_writer"] is True
 
 
 def test_usage_accumulator_still_sums_repair_calls():

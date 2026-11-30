@@ -545,6 +545,7 @@ def test_micro_quiz_scopes_to_slides_and_sanitizes_explanation():
                     ],
                     "correct_index": 0,
                     "explanation": "Nguồn (chunk c2) nêu vượt quá khả năng công cụ truyền thống. Đây là mức độ hiểu (understand) vì tóm tắt khái niệm.",
+                    "evidence_quote": "vượt quá khả năng công cụ truyền thống.",
                     "difficulty": "easy",
                     "lo_alignment_rationale": "Kiểm tra khái niệm trang 2",
                     "source_chunk_ids": ["c2"],

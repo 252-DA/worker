@@ -9,7 +9,7 @@ contracts/integration-events/v1/content-generation-result.json và dạng cột 
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from worker.use_cases.shared.verification import Verification
@@ -46,6 +46,15 @@ class GeneratedQuizItem:
     judge_model: str | None
     verification: Verification
     difficulty: str = "medium"
+    regenerator_model: str | None = None
+    lo_alignment_rationale: str = ""
+    # True khi model không trả chunk_id nào khớp đoạn đã đưa: source_chunk_ids
+    # khi đó là toàn bộ đoạn trong prompt (câu được viết từ tập này), không
+    # phải đoạn làm căn cứ cụ thể.
+    source_ids_inferred: bool = False
+    # Các mục hồ sơ khác do use case tính (câu trích, kết quả luật, giám khảo
+    # hai lượt...). Ghi thẳng vào verification_evidence.
+    extra_evidence: dict[str, Any] = field(default_factory=dict)
 
     @property
     def quiz_id(self) -> str:
@@ -66,11 +75,17 @@ class GeneratedQuizItem:
             "verification_status": self.verification.status,
             "verification_evidence": self.verification.evidence(
                 writer_model=self.model_id,
+                regenerator_model=self.regenerator_model,
                 judge_model=self.judge_model,
                 source_chunk_ids=chunk_ids,
-                # Mức Bloom được YÊU CẦU khi sinh; không có bước nào đánh giá
-                # câu thực sự đạt mức này.
+                # Mức Bloom được YÊU CẦU khi sinh.
                 requested_bloom_level=self.bloom_level,
+                # Model viết hai trường này cho mỗi câu; core-api chặn khóa lạ
+                # ở cấp câu nên chúng đi trong hồ sơ để trang duyệt hiện được.
+                writer_difficulty=self.difficulty,
+                lo_alignment_rationale=self.lo_alignment_rationale or None,
+                source_ids_inferred=self.source_ids_inferred,
+                **self.extra_evidence,
             ),
         }
 

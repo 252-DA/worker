@@ -5,7 +5,7 @@ Hai use case cùng chọn LO từ một target (lo/chapter/assessment) và cùng
 đoạn nguồn cho LO đó. Luật "module theo chương chỉ được dùng slide của chương
 đã chọn" phải giống hệt nhau ở cả hai, nên nó nằm ở đây một lần.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from document_chunk.domain.exceptions import ProcessingError
@@ -29,6 +29,7 @@ class QuizContextClient(Protocol):
         bloom_level: str | None = None,
         assessment_style: str = "quiz",
         top_k: int = 5,
+        source_document_ids: list[str] | None = None,
     ):
         ...
 
@@ -37,6 +38,31 @@ class QuizContextClient(Protocol):
 class LoTarget:
     course: StoredCourse
     lo: StoredLearningOutcome
+
+
+# Số đoạn nguồn theo số câu yêu cầu: 5 đoạn cho tới 5 câu, tối đa 10.
+MIN_CONTEXT_CHUNKS = 5
+MAX_CONTEXT_CHUNKS = 10
+_LOCAL_CHUNK_CHARS = 1200
+
+
+def context_top_k(count: int) -> int:
+    return max(MIN_CONTEXT_CHUNKS, min(MAX_CONTEXT_CHUNKS, int(count or 0)))
+
+
+@dataclass(frozen=True)
+class LoContext:
+    """Đoạn nguồn đã đánh số cho prompt, kèm text gốc theo chunk id để kiểm câu trích."""
+
+    parts: list[str]
+    chunk_ids: list[str]
+    document_id: str | None
+    texts: dict[str, str] = field(default_factory=dict)
+    pages: dict[str, int | None] = field(default_factory=dict)
+    via: str = "local"
+
+    def as_tuple(self) -> tuple[list[str], list[str], str | None]:
+        return self.parts, self.chunk_ids, self.document_id
 
 
 class LoContextLoader:
@@ -132,48 +158,81 @@ class LoContextLoader:
         bloom: str | None,
         style: str,
         source_document_ids: list[str] | None,
+        top_k: int = MIN_CONTEXT_CHUNKS,
     ) -> Result[tuple[list[str], list[str], str | None], Exception]:
+        """(đoạn nguồn đã đánh số, chunk_id tương ứng, document_id đầu tiên)."""
+        result = self.load_context(
+            course_id=course_id,
+            lo_id=lo_id,
+            lo_code=lo_code,
+            lo_statement=lo_statement,
+            bloom=bloom,
+            style=style,
+            source_document_ids=source_document_ids,
+            top_k=top_k,
+        )
+        if result.is_err():
+            return Err(result.error)
+        return Ok(result.unwrap().as_tuple())
+
+    def load_context(
+        self,
+        *,
+        course_id: str,
+        lo_id: str,
+        lo_code: str,
+        lo_statement: str,
+        bloom: str | None,
+        style: str,
+        source_document_ids: list[str] | None,
+        top_k: int = MIN_CONTEXT_CHUNKS,
+        retrieval_hint: str | None = None,
+    ) -> Result[LoContext, Exception]:
         """
-        Trả về (đoạn nguồn đã đánh số, chunk_id tương ứng, document_id đầu tiên).
+        Luôn hỏi MCP trước, kể cả khi giảng viên chọn tài liệu: MCP lọc đoạn của
+        LO theo đúng các tài liệu đó rồi xếp theo ngữ nghĩa. Trước đây có danh
+        sách tài liệu là đi thẳng đường tại chỗ (5 đoạn đầu theo confidence,
+        không xếp theo mức liên quan) — đúng hai lối sinh giảng viên dùng nhiều
+        nhất. Đường tại chỗ chỉ còn là dự phòng khi MCP lỗi, và vẫn không bao giờ
+        lấy đoạn ngoài các tài liệu đã chọn.
         """
-        # Module launches must use only the selected chapter's lecture sources.
-        # Generic MCP retrieval has no document filter, so use local LO mappings
-        # for this explicit scope and never fall back to another chapter.
-        if self._context_client is not None and source_document_ids is None:
+        if self._context_client is not None:
+            query = lo_statement
+            if retrieval_hint:
+                # Gợi ý cho tìm kiếm theo mức Bloom (ví dụ mức Vận dụng tìm đoạn
+                # có quy trình/ví dụ), để các ô khác mức của cùng LO không nhận
+                # đúng cùng một bộ đoạn.
+                query = f"{lo_statement} ({retrieval_hint})"
             try:
                 context = self._context_client.retrieve_quiz_context(
                     course_id=course_id,
                     lo_code=lo_code,
-                    query=lo_statement,
+                    query=query,
                     bloom_level=bloom,
                     assessment_style=style,
-                    top_k=5,
+                    top_k=top_k,
+                    source_document_ids=(
+                        [str(v) for v in source_document_ids]
+                        if source_document_ids is not None
+                        else None
+                    ),
                 )
-                parts: list[str] = []
-                source_ids: list[str] = []
-                source_document_id: str | None = None
-                total_chars = 0
-                for index, chunk in enumerate(context.chunks, start=1):
-                    content = chunk.content.strip()
-                    if not content:
-                        continue
-                    snippet = (
-                        f"[{index}] (chunk_id={chunk.chunk_id}, "
-                        f"page={chunk.page_number or 'n/a'})\n{content}"
-                    )
-                    if parts and total_chars + len(snippet) > self._max_context_chars:
-                        break
-                    parts.append(snippet)
-                    source_ids.append(chunk.chunk_id)
-                    source_document_id = source_document_id or chunk.document_id
-                    total_chars += len(snippet)
-                if parts:
+                bundle = self._bundle(
+                    (
+                        (chunk.chunk_id, chunk.document_id, chunk.page_number, chunk.content)
+                        for chunk in context.chunks
+                    ),
+                    top_k=top_k,
+                    via="mcp",
+                )
+                if bundle.parts:
                     logger.info(
                         f"{self._log_prefix}.context.mcp",
                         lo_id=lo_id,
-                        chunks=len(parts),
+                        chunks=len(bundle.parts),
+                        scoped=source_document_ids is not None,
                     )
-                    return Ok((parts, source_ids, source_document_id))
+                    return Ok(bundle)
             except Exception as exc:
                 if not self._fallback_to_local_context:
                     return Err(
@@ -192,28 +251,61 @@ class LoContextLoader:
         if chunks_result.is_err():
             return Err(chunks_result.error)
 
-        context_parts: list[str] = []
-        total_chars = 0
-        source_chunk_ids: list[str] = []
-        local_document_id: str | None = None
         candidates = chunks_result.unwrap()
         if source_document_ids is not None:
             # psycopg returns UUID objects even though the metadata port types
             # IDs as strings. Normalize before comparing with JSON job IDs.
             allowed_documents = {str(value) for value in source_document_ids}
             candidates = [c for c in candidates if str(c.document_id) in allowed_documents]
-        for index, chunk in enumerate(candidates[:5], start=1):
-            text = (chunk.content_text or "").strip()
+        return Ok(self._bundle(
+            (
+                (str(c.chunk_id), str(c.document_id), c.page_number, c.content_text)
+                for c in candidates
+            ),
+            top_k=top_k,
+            via="local",
+            clip=_LOCAL_CHUNK_CHARS,
+        ))
+
+    def _bundle(self, rows, *, top_k: int, via: str, clip: int | None = None) -> LoContext:
+        parts: list[str] = []
+        chunk_ids: list[str] = []
+        texts: dict[str, str] = {}
+        pages: dict[str, int | None] = {}
+        document_id: str | None = None
+        total_chars = 0
+        for chunk_id, doc_id, page, content in rows:
+            text = (content or "").strip()
             if not text:
                 continue
-            snippet = f"[{index}] (chunk_id={chunk.chunk_id})\n{text[:1200]}"
-            if context_parts and total_chars + len(snippet) > self._max_context_chars:
+            shown = text[:clip] if clip else text
+            snippet = (
+                f"[{len(parts) + 1}] (chunk_id={chunk_id}, page={page or 'n/a'})\n{shown}"
+            )
+            if parts and total_chars + len(snippet) > self._max_context_chars:
                 break
-            context_parts.append(snippet)
-            source_chunk_ids.append(str(chunk.chunk_id))
-            local_document_id = local_document_id or str(chunk.document_id)
+            parts.append(snippet)
+            chunk_ids.append(str(chunk_id))
+            texts[str(chunk_id)] = shown
+            pages[str(chunk_id)] = page
+            document_id = document_id or (str(doc_id) if doc_id else None)
             total_chars += len(snippet)
-        return Ok((context_parts, source_chunk_ids, local_document_id))
+            if len(parts) >= top_k:
+                break
+        return LoContext(
+            parts=parts,
+            chunk_ids=chunk_ids,
+            document_id=document_id,
+            texts=texts,
+            pages=pages,
+            via=via,
+        )
 
 
-__all__ = ["LoContextLoader", "LoTarget", "QuizContextClient"]
+__all__ = [
+    "LoContext",
+    "LoContextLoader",
+    "LoTarget",
+    "QuizContextClient",
+    "context_top_k",
+]

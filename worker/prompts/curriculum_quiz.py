@@ -1,9 +1,10 @@
 """
 Prompt sinh câu hỏi theo LO (``GenerateCurriculumQuizUseCase``).
 
-Ba bước: sinh một mẻ câu, kiểm tra từng câu với đoạn nguồn, viết lại câu bị loại.
-Mỗi mẻ một kiểu câu; phần khác nhau giữa các kiểu nằm trong ``_KINDS``. Dạng
-đáp án lưu xuống DB của từng kiểu: core-api ``src/modules/question/question-types.ts``.
+Hai bước dùng prompt ở đây: sinh một mẻ câu (kể cả mẻ bù) và viết lại câu bị
+loại. Bước chấm hai lượt nằm ở ``worker.prompts.quiz_judge``. Mỗi mẻ một kiểu
+câu; phần khác nhau giữa các kiểu nằm trong ``_KINDS``. Dạng đáp án lưu xuống
+DB của từng kiểu: core-api ``src/modules/question/question-types.ts``.
 """
 import json
 from collections.abc import Callable, Sequence
@@ -11,16 +12,47 @@ from dataclasses import dataclass
 from typing import Any
 
 from worker.prompts._common import SOURCE_LANGUAGE, Prompt, excerpts, json_system, lo_line
+from worker.prompts.bloom_guide import bloom_instructions
 
-_STYLES = {
-    "quiz": "quick recall / comprehension",
-    "midterm": "mixed application and analysis",
-    "final": "integrative synthesis across topics",
-}
+# Mẫu JSON verdict dùng chung cho prompt kiểm quiz micro-content. Định nghĩa
+# từng nhãn theo kiểu câu nằm ở ``_Kind.verdicts``, đặt TRƯỚC mẫu này.
+VERDICTS_JSON = (
+    '{"verdicts":[{"question_index":0,'
+    '"verdict":"supported|contradicted|not_enough_evidence","reason":"..."}]}'
+)
 
 _TAIL_JSON = (
-    '"explanation":"...","difficulty":"easy|medium|hard",'
+    '"explanation":"...",'
+    '"evidence_quote":"<1-2 sentences copied word for word from one excerpt>",'
+    '"difficulty":"easy|medium|hard",'
     '"lo_alignment_rationale":"...","source_chunk_ids":["..."]}'
+)
+_DISTRACTORS_JSON = '"distractor_rationales":[{"choice":"<a wrong choice>","misconception":"..."}],'
+
+# Quy tắc chung cho mọi kiểu câu: câu tự đứng được (không nhắc đoạn trích, số
+# thứ tự đoạn hay chunk id), có câu trích nguyên văn để code kiểm (mục 3.2), và
+# không hỏi trùng ý.
+COMMON_RULES = (
+    "Every question, choice and explanation must stand on its own for a learner who "
+    'never sees the excerpts: never write "the excerpt", "the passage", "the source", '
+    '"the text above", "đoạn trích", "theo tài liệu", "tài liệu trên", an excerpt number '
+    "such as [2], or a chunk_id.\n"
+    "evidence_quote: copy 1-2 sentences WORD FOR WORD from ONE excerpt that prove the "
+    "correct answer. Do not paraphrase, translate, fix typos or join sentences from "
+    "different excerpts; mark a skipped part with \u2026.\n"
+    "source_chunk_ids: the chunk_id of the excerpt the quote comes from.\n"
+    "Each question must test a different idea; never ask the same thing twice.\n"
+)
+
+# Hướng dẫn viết phương án sai theo Haladyna, Downing & Rodriguez (2002).
+_DISTRACTOR_RULES = (
+    "Wrong choices must each be plausible to a learner who has NOT mastered the LO: "
+    "build each one from a common misconception or a typical error, never from an "
+    "unrelated idea. Keep all choices similar in length, grammar and level of detail. "
+    'Do not use absolute words ("always", "never", "only", "luôn", "không bao giờ", '
+    '"chỉ") that give the answer away. Never use "all of the above", "none of the '
+    'above", "cả A và B" or similar. distractor_rationales: for EVERY wrong choice, '
+    "give its exact text and the misconception it represents.\n"
 )
 
 
@@ -93,24 +125,23 @@ _KINDS: dict[str, _Kind] = {
         noun="multiple-choice questions",
         rules=(
             "Each question MUST have exactly 4 choices, one correct_index (0-3), "
-            "an explanation, and a lo_alignment_rationale.\n"
+            "an explanation, and a lo_alignment_rationale.\n" + _DISTRACTOR_RULES
         ),
-        item_json='{"question":"...","choices":["...","...","...","..."],"correct_index":0,' + _TAIL_JSON,
+        item_json=(
+            '{"question":"...","choices":["...","...","...","..."],"correct_index":0,'
+            + _DISTRACTORS_JSON + _TAIL_JSON
+        ),
         check_subject="a multiple-choice quiz",
         verdicts=(
             '- "supported": the marked-correct choice and explanation are accurate '
-            "per the source, AND the other three choices are clearly wrong (not "
-            "arguably correct too).\n"
+            "per the source, AND no other choice is also defensible as correct.\n"
             '- "contradicted": the marked-correct choice is wrong, the explanation '
             "misstates the source, or another choice is also defensible as correct.\n"
         ),
         render=_mcq_single,
         regen_subject="multiple-choice question",
         regen_freedom="you may change the wording, choices, or correct_index as needed",
-        render_rejected=lambda q: (
-            f"Rejected question: {q.question}\n"
-            f"Rejected choices: {list(q.choices)}\n"
-        ),
+        render_rejected=_rejected_json,
     ),
     "MCQ_MULTI": _Kind(
         noun="multiple-answer questions (select all that apply)",
@@ -120,12 +151,16 @@ _KINDS: dict[str, _Kind] = {
             "and every other choice clearly wrong according to the source. Phrase the "
             "question so the learner knows to select all correct choices. Include an "
             "explanation that justifies each choice, and a lo_alignment_rationale.\n"
+            + _DISTRACTOR_RULES
         ),
-        item_json='{"question":"...","choices":["...","...","...","..."],"correct_indices":[0,2],' + _TAIL_JSON,
+        item_json=(
+            '{"question":"...","choices":["...","...","...","..."],"correct_indices":[0,2],'
+            + _DISTRACTORS_JSON + _TAIL_JSON
+        ),
         check_subject="a multiple-answer quiz (select all that apply)",
         verdicts=(
             '- "supported": every marked-correct choice is accurate per the source, '
-            "every other choice is clearly wrong, and the explanation is accurate.\n"
+            "no unmarked choice is also defensible as correct, and the explanation is accurate.\n"
             '- "contradicted": a marked-correct choice is wrong, an unmarked choice is '
             "also defensible as correct, or the explanation misstates the source.\n"
         ),
@@ -210,6 +245,16 @@ _KINDS: dict[str, _Kind] = {
 QUESTION_TYPES = tuple(_KINDS)
 
 
+def _existing_block(existing: Sequence[str]) -> str:
+    if not existing:
+        return ""
+    listed = "\n".join(f"- {q}" for q in existing)
+    return (
+        "Questions already written for this LO (do not repeat, paraphrase or test the "
+        f"same idea as any of them):\n{listed}\n\n"
+    )
+
+
 def generation(
     *,
     course_title: str,
@@ -217,54 +262,35 @@ def generation(
     lo_vi: str,
     lo_en: str | None,
     bloom: str,
-    style: str,
     count: int,
     context_parts: Sequence[str],
     question_type: str = "MCQ_SINGLE",
+    existing_questions: Sequence[str] = (),
 ) -> Prompt:
+    """
+    Mẻ sinh chính, hoặc mẻ bù khi có ``existing_questions`` (câu đã giữ).
+
+    Không còn dòng "Assessment style": web luôn gửi style="quiz" và dòng
+    "quick recall / comprehension" kéo câu về mức Nhớ, ngược với mức Bloom yêu
+    cầu ngay trên nó. Mức Bloom là chỉ dẫn duy nhất về độ khó nhận thức.
+    """
     kind = _KINDS[question_type]
-    style_desc = _STYLES.get(style, style)
     return Prompt(
-        name="quiz_generation",
+        name="quiz_generation_topup" if existing_questions else "quiz_generation",
         system=json_system("You are an assessment writer for a university course."),
         user=(
             f"You are creating an assessment item for course: {course_title}\n"
             f"Target Learning Outcome: {lo_line(lo_code, lo_vi, lo_en)}\n"
             f"Bloom level required: {bloom}\n"
-            f"Assessment style: {style} ({style_desc})\n"
+            f"{bloom_instructions(bloom)}"
             f"{SOURCE_LANGUAGE}\n\n"
             f"Source excerpts (each with chunk_id):\n{excerpts(context_parts)}\n\n"
+            f"{_existing_block(existing_questions)}"
             f"Generate {count} {kind.noun} strictly aligned to the LO.\n"
             f"{kind.rules}"
+            f"{COMMON_RULES}"
             "Return strict JSON:\n"
             f'{{"questions":[{kind.item_json}]}}'
-        ),
-    )
-
-
-def verification(
-    context_parts: Sequence[str],
-    questions: Sequence[Any],
-    question_type: str = "MCQ_SINGLE",
-) -> Prompt:
-    kind = _KINDS[question_type]
-    questions_text = "\n\n".join(kind.render(idx, q) for idx, q in enumerate(questions))
-    return Prompt(
-        name="quiz_verification",
-        system=json_system("You are a strict fact-checker for a university assessment."),
-        user=(
-            f"You are checking {kind.check_subject} for factual correctness. "
-            "Using ONLY the source excerpts below (not outside knowledge), check "
-            "each question.\n\n"
-            f"Source excerpts:\n{excerpts(context_parts)}\n\n"
-            f"Questions to check:\n{questions_text}\n\n"
-            "For each question index, decide:\n"
-            f"{kind.verdicts}"
-            '- "not_enough_evidence": the source excerpts do not cover this enough '
-            "to check.\n"
-            "Return strict JSON:\n"
-            '{"verdicts":[{"question_index":0,'
-            '"verdict":"supported|contradicted|not_enough_evidence","reason":"..."}]}'
         ),
     )
 
@@ -274,18 +300,34 @@ def regeneration(
     original: Any,
     reason: str,
     question_type: str = "MCQ_SINGLE",
+    *,
+    lo_text: str | None = None,
+    bloom: str | None = None,
 ) -> Prompt:
+    """
+    Viết lại một câu bị loại. ``reason`` có thể đến từ luật bằng code, bước
+    kiểm câu trích hoặc giám khảo, nên prompt không giả định lý do là "không
+    bám nguồn".
+    """
     kind = _KINDS[question_type]
+    target = ""
+    if lo_text:
+        target += f"Target Learning Outcome: {lo_text}\n"
+    if bloom:
+        target += f"Bloom level required: {bloom}\n{bloom_instructions(bloom)}"
     return Prompt(
         name="quiz_regeneration",
         system=json_system("You are an assessment writer fixing one rejected question."),
         user=(
-            f"A fact-checker rejected the following {kind.regen_subject} because "
-            "it is not properly grounded in the source excerpts below. Rewrite it so "
-            f"the problem is fixed. Keep the same topic and difficulty; {kind.regen_freedom}.\n\n"
+            f"A reviewer rejected the following {kind.regen_subject}. Rewrite it so every "
+            "problem in the reviewer feedback is fixed. Keep the same Learning Outcome and "
+            f"Bloom level; {kind.regen_freedom}.\n"
+            f"{target}\n"
             f"Source excerpts:\n{excerpts(context_parts)}\n\n"
             f"{kind.render_rejected(original)}"
-            f"Fact-checker feedback: {reason}\n\n"
+            f"Reviewer feedback: {reason}\n\n"
+            f"{kind.rules}"
+            f"{COMMON_RULES}"
             "Return strict JSON for ONE corrected question:\n"
             f"{kind.item_json}"
         ),

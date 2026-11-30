@@ -30,9 +30,18 @@ def _texts(values: list[str], *, label: str) -> list[str]:
 class QuestionBase(BaseModel):
     question: str
     explanation: str
+    # Câu chép nguyên văn từ một đoạn nguồn làm căn cứ cho đáp án; code kiểm
+    # nó có thật trong đoạn nguồn (evidence_quote.py). Thiếu thì câu vào vòng
+    # sửa, không bị loại ở bước đọc JSON.
+    evidence_quote: str = ""
     difficulty: str = "medium"
     lo_alignment_rationale: str = ""
     source_chunk_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("evidence_quote", "lo_alignment_rationale", mode="before")
+    @classmethod
+    def _none_to_empty(cls, value: object) -> object:
+        return "" if value is None else value
 
     @field_validator("question", "explanation")
     @classmethod
@@ -51,11 +60,30 @@ class QuestionBase(BaseModel):
         return v
 
 
+class DistractorRationale(BaseModel):
+    """Hiểu lầm mà một phương án sai đại diện (giám khảo và giảng viên đọc)."""
+
+    choice: str
+    misconception: str = ""
+
+
+def _rationales(value: object) -> object:
+    # Model đôi khi trả null hoặc chuỗi rỗng thay cho mảng rỗng.
+    if value is None or value == "":
+        return []
+    return value
+
+
 class CurriculumQuestion(QuestionBase):
     """MCQ_SINGLE: 4 phương án, một đáp án đúng."""
 
     choices: list[str] = Field(min_length=4, max_length=4)
     correct_index: int = Field(ge=0, le=3)
+    distractor_rationales: list[DistractorRationale] = Field(default_factory=list)
+
+    _normalize_rationales = field_validator("distractor_rationales", mode="before")(
+        classmethod(lambda cls, v: _rationales(v))
+    )
 
     @field_validator("choices")
     @classmethod
@@ -71,6 +99,11 @@ class MultiAnswerQuestion(QuestionBase):
 
     choices: list[str] = Field(min_length=4, max_length=6)
     correct_indices: list[int] = Field(min_length=1)
+    distractor_rationales: list[DistractorRationale] = Field(default_factory=list)
+
+    _normalize_rationales = field_validator("distractor_rationales", mode="before")(
+        classmethod(lambda cls, v: _rationales(v))
+    )
 
     @field_validator("choices")
     @classmethod
@@ -158,6 +191,65 @@ class QuestionVerdict(BaseModel):
 
 class QuizVerificationPayload(BaseModel):
     verdicts: list[QuestionVerdict] = Field(min_length=1)
+
+
+# --- Giám khảo hai lượt (worker/prompts/quiz_judge.py) ----------------------
+
+
+def _str_list(value: object) -> object:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    return [str(v) for v in value] if isinstance(value, list) else value
+
+
+class SolverAnswer(BaseModel):
+    """Lượt 1: câu trả lời của giám khảo khi KHÔNG biết đáp án."""
+
+    question_index: int
+    selected: list[str] = Field(default_factory=list)
+    defensible: list[str] = Field(default_factory=list)
+    insufficient_source: bool = False
+    reason: str = ""
+
+    _lists = field_validator("selected", "defensible", mode="before")(
+        classmethod(lambda cls, v: _str_list(v))
+    )
+
+
+class SolverPayload(BaseModel):
+    answers: list[SolverAnswer] = Field(min_length=1)
+
+
+class DistractorReview(BaseModel):
+    choice: str = ""
+    plausible: bool = True
+    matches_rationale: bool | None = None
+    note: str = ""
+
+
+class ItemReview(BaseModel):
+    """Lượt 2: chấm có đáp án."""
+
+    question_index: int
+    verdict: Literal["supported", "contradicted", "not_enough_evidence"]
+    reason: str = ""
+    lo_aligned: bool | None = None
+    lo_reason: str = ""
+    assessed_bloom: str | None = None
+    bloom_reason: str = ""
+    distractors: list[DistractorReview] = Field(default_factory=list)
+    accept_alternative: bool = False
+
+    @field_validator("distractors", mode="before")
+    @classmethod
+    def _distractors(cls, value: object) -> object:
+        return [] if value is None else value
+
+
+class ReviewPayload(BaseModel):
+    reviews: list[ItemReview] = Field(min_length=1)
 
 
 def answer_layout(
@@ -249,6 +341,12 @@ def answer_key_problem(
 __all__ = [
     "CurriculumQuestion",
     "CurriculumQuizPayload",
+    "DistractorRationale",
+    "DistractorReview",
+    "ItemReview",
+    "ReviewPayload",
+    "SolverAnswer",
+    "SolverPayload",
     "FillBlankQuestion",
     "MultiAnswerQuestion",
     "QUESTION_MODELS",

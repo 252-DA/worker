@@ -1,7 +1,7 @@
 """Container của content-generation worker: quiz, card, quan hệ, Micro Content."""
 import threading
 
-from ai_runtime.catalog import QUIZ_GENERATION, QUIZ_VERIFICATION
+from ai_runtime.catalog import QUIZ_GENERATION, QUIZ_REGENERATION, QUIZ_VERIFICATION
 from document_chunk.shared.logger import get_logger
 
 from worker.config import WorkerSettings, get_worker_settings
@@ -34,19 +34,26 @@ class CurriculumQuizContainer(BaseWorkerContainer):
         Người viết câu và người chấm là hai model khác nhau trong cùng một
         process: model vừa viết một câu sai có xu hướng chấm là câu đúng.
         Hai task trỏ cùng profile thì registry trả lại đúng một client.
+        Chỉ cảnh báo, không chặn: dev có thể chỉ có một model chạy được.
         """
         writer = self.roles.role(QUIZ_GENERATION)
         judge = self.roles.role(QUIZ_VERIFICATION)
-        same = writer.profile if writer.profile == judge.profile else None
+        regenerator = self.roles.role(QUIZ_REGENERATION)
+        authors = {writer.profile, regenerator.profile}
+        same = judge.profile if judge.profile in authors else None
         with self._warn_lock:
             if same and same != self._warned_same_model:
                 logger.warning(
                     "worker_container.quiz_judge_is_writer",
                     profile=same,
-                    hint="chọn model kiểm chứng khác model viết nội dung",
+                    hint="chọn model kiểm chứng khác model viết/sửa nội dung",
                 )
             self._warned_same_model = same
         return writer, judge
+
+    def _regenerator(self):
+        """Model sửa câu bị loại (task quiz_regeneration; catalog mặc định = model viết)."""
+        return self.roles.role(QUIZ_REGENERATION)
 
     @property
     def generate_curriculum_quiz_use_case(self):
@@ -61,6 +68,7 @@ class CurriculumQuizContainer(BaseWorkerContainer):
             llm_provider=writer.provider,
             llm_profile=writer.profile,
             verifier=judge,
+            regenerator=self._regenerator(),
         )
 
     @property
@@ -81,6 +89,7 @@ class CurriculumQuizContainer(BaseWorkerContainer):
             llm_provider=writer.provider,
             llm_profile=writer.profile,
             verifier=judge,
+            regenerator=self._regenerator(),
         )
 
     @property
@@ -134,6 +143,7 @@ class CurriculumQuizContainer(BaseWorkerContainer):
             llm_provider=writer.provider,
             llm_profile=writer.profile,
             verifier=judge,
+            regenerator=self._regenerator(),
         )
 
 

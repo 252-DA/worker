@@ -5,13 +5,17 @@ Chấm cả mẻ, cho từng phần tử bị loại một số lượt sửa c�
 sai sau lượt cuối thì trả về riêng để người gọi **không lưu**.
 
 Mỗi phần tử giữ lại mang theo kết luận của judge (``Verification``) để core-api
-lưu vào ``verification_status`` / ``verification_evidence``. Judge chỉ kiểm
-câu/card có bám đoạn nguồn hay không (``criterion = source_grounding``); nó
-KHÔNG đánh giá mức Bloom — mức Bloom trong hồ sơ là mức được yêu cầu.
+lưu vào ``verification_status`` / ``verification_evidence``.
+
+- ``criterion = source_grounding`` (card, quiz micro-content, kịch bản video):
+  judge chỉ kiểm có bám đoạn nguồn hay không.
+- ``criterion = two_pass_judge`` (quiz theo LO): luật bằng code và câu trích
+  nguyên văn chạy trước, rồi giám khảo tự giải (lượt 1) và chấm có đáp án
+  (lượt 2); kết quả từng lượt nằm trong ``JudgeVerdict.details``.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Generic, Iterable, TypeVar
 
 T = TypeVar("T")
@@ -28,6 +32,12 @@ JUDGE_FAILED = "judge_failed"
 NO_VERDICT = "no_verdict"
 
 CRITERION = "source_grounding"
+TWO_PASS_CRITERION = "two_pass_judge"
+
+# Verdict không đạt ngoài hai nhãn của judge một lượt.
+RULE_VIOLATION = "rule_violation"  # luật bằng code hoặc câu trích không có trong nguồn
+AMBIGUOUS = "ambiguous"            # lượt 1: nhiều đáp án bảo vệ được / hai lần giải khác nhau
+KEY_MISMATCH = "key_mismatch"      # lượt 1: giám khảo tự giải ra đáp án khác
 
 # Lý do của judge là văn bản tự do của model: chặn độ dài để hồ sơ (jsonb) và
 # payload kết quả không phình theo một câu trả lời lan man.
@@ -45,6 +55,8 @@ def _clip(text: str | None) -> str | None:
 class JudgeVerdict:
     verdict: str
     reason: str = ""
+    # Kết quả chi tiết (luật, lượt 1, lượt 2...) ghi thẳng vào hồ sơ.
+    details: dict[str, Any] | None = field(default=None, compare=False)
 
     @property
     def supported(self) -> bool:
@@ -79,6 +91,8 @@ class Verification:
     regeneration_attempts: int
     regenerations_applied: int
     history: tuple[VerdictRecord, ...] = ()
+    judge_details: dict[str, Any] | None = None
+    criterion: str = CRITERION
 
     def evidence(
         self,
@@ -86,11 +100,13 @@ class Verification:
         writer_model: str | None,
         judge_model: str | None,
         source_chunk_ids: Iterable[str],
+        regenerator_model: str | None = None,
         **extra: Any,
     ) -> dict[str, Any]:
         """Hồ sơ lưu vào ``verification_evidence`` (jsonb)."""
+        authors = {m for m in (writer_model, regenerator_model) if m}
         return {
-            "criterion": CRITERION,
+            "criterion": self.criterion,
             "judge_verdict": self.judge_verdict,
             "judge_reason": _clip(self.judge_reason),
             "inconclusive_reason": self.inconclusive_reason,
@@ -101,11 +117,13 @@ class Verification:
                 for r in self.history
             ],
             "writer_model": writer_model,
+            "regenerator_model": regenerator_model or writer_model,
             "judge_model": judge_model,
-            # Cùng một model vừa viết vừa chấm có xu hướng tự nhận là đúng:
-            # ghi lại để người đọc hồ sơ biết độ tin của VERIFIED.
-            "judge_is_writer": bool(writer_model) and writer_model == judge_model,
+            # Cùng một model vừa viết (hoặc sửa) vừa chấm có xu hướng tự nhận là
+            # đúng: ghi lại để người đọc hồ sơ biết độ tin của VERIFIED.
+            "judge_is_writer": bool(judge_model) and judge_model in authors,
             "source_chunk_ids": list(source_chunk_ids),
+            **(self.judge_details or {}),
             **extra,
         }
 
@@ -159,6 +177,7 @@ def verify_and_refine(
     regenerate: Callable[[T, str], T | None],
     max_retries: int,
     on_exhausted: Callable[[list[int]], None] | None = None,
+    criterion: str = CRITERION,
 ) -> RefineResult[T]:
     """
     Chấm, sinh lại phần tử hỏng, lặp tối đa ``max_retries`` lượt sửa.
@@ -208,22 +227,38 @@ def verify_and_refine(
                 regeneration_attempts=attempts[i],
                 regenerations_applied=applied[i],
                 history=tuple(history[i]),
+                judge_details=verdict.details if verdict else None,
+                criterion=criterion,
             )))
         return RefineResult(
             kept=kept, rejected=rejected, judge_rounds=rounds, judge_failed=judge_failed
         )
 
+    # Vòng 0 chấm cả mẻ; từ vòng 1 chỉ chấm lại phần tử vừa được sửa thành
+    # công. Chấm lại phần tử đã đạt vừa tốn token vừa có rủi ro: model không
+    # cho cùng kết quả mỗi lần, nên phần tử tốt có thể bị chấm trượt rồi bị
+    # sửa hoặc loại oan.
+    to_judge = list(range(n))
     for round_no in range(max_retries + 1):
-        verdicts = judge(current)
-        if verdicts is None:
-            return finish({}, round_no + 1, judge_failed=True)
+        if to_judge:
+            verdicts = judge([current[i] for i in to_judge])
+            if verdicts is None:
+                return finish({}, round_no + 1, judge_failed=True)
+            # Chỉ số judge trả về là vị trí trong danh sách con: ánh xạ về vị trí gốc.
+            this_round = {
+                to_judge[j]: v for j, v in verdicts.items() if 0 <= j < len(to_judge)
+            }
+            for i, verdict in sorted(this_round.items()):
+                latest[i] = verdict
+                history[i].append(
+                    VerdictRecord(round=round_no, verdict=verdict.verdict, reason=verdict.reason)
+                )
 
-        this_round = {i: v for i, v in verdicts.items() if 0 <= i < n}
-        for i, verdict in sorted(this_round.items()):
-            latest[i] = verdict
-            history[i].append(VerdictRecord(round=round_no, verdict=verdict.verdict, reason=verdict.reason))
-
-        failing = {i: v.reason for i, v in this_round.items() if not v.supported}
+        # Phần tử sửa hỏng không được chấm lại nhưng vẫn mang verdict trượt cũ,
+        # nên vẫn được sửa tiếp và vẫn bị loại nếu hết lượt.
+        failing = {
+            i: v.reason for i, v in enumerate(latest) if v is not None and not v.supported
+        }
         if not failing:
             return finish({}, round_no + 1, judge_failed=False)
 
@@ -232,7 +267,8 @@ def verify_and_refine(
                 on_exhausted(sorted(failing.keys()))
             return finish(failing, round_no + 1, judge_failed=False)
 
-        for index, reason in failing.items():
+        to_judge = []
+        for index, reason in sorted(failing.items()):
             attempts[index] += 1
             fixed = regenerate(current[index], reason)
             if fixed is not None:
@@ -240,12 +276,17 @@ def verify_and_refine(
                 applied[index] += 1
                 # Bản mới chưa được chấm: kết luận cũ thuộc về bản đã bị thay.
                 latest[index] = None
+                to_judge.append(index)
 
     return finish({}, max_retries + 1, judge_failed=False)  # pragma: no cover
 
 
 __all__ = [
+    "AMBIGUOUS",
     "CRITERION",
+    "KEY_MISMATCH",
+    "RULE_VIOLATION",
+    "TWO_PASS_CRITERION",
     "FLAGGED",
     "INCONCLUSIVE",
     "JUDGE_FAILED",

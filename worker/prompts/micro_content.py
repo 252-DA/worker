@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from worker.prompts._common import SOURCE_LANGUAGE, Prompt, excerpts, json_system
-from worker.prompts.curriculum_quiz import _KINDS
+from worker.prompts.curriculum_quiz import _KINDS, COMMON_RULES, VERDICTS_JSON
 
 
 def outline_suggestion(
@@ -292,8 +292,16 @@ def micro_quiz_generation(
     count: int = 3,
     context_parts: Sequence[str],
     question_type: str = "MCQ_SINGLE",
+    existing_questions: Sequence[str] = (),
 ) -> Prompt:
     kind = _KINDS[question_type]
+    existing = (
+        "Các câu đã có cho bài này (KHÔNG lặp lại, không diễn đạt lại, không hỏi cùng ý):\n"
+        + "\n".join(f"- {q}" for q in existing_questions)
+        + "\n"
+        if existing_questions
+        else ""
+    )
     lo_context = (
         f"LO tham khảo ngữ cảnh chung ({lo_code}): {lo_vi}"
         + (f" ({lo_en})" if lo_en else "")
@@ -321,13 +329,15 @@ def micro_quiz_generation(
         "(`understand`, `remember`, `apply`, `mức độ hiểu`, ...) trong `explanation`; "
         "có thể nhắc tự nhiên như 'Theo nội dung bài giảng...' hoặc 'Theo slide trang ...'.\n"
         "- Trường `lo_alignment_rationale` ghi ngắn 1 câu câu hỏi củng cố ý nào trong bài học; "
-        "`source_chunk_ids` liệt kê các chunk ID trích dẫn thực tế để hệ thống lưu vết.\n\n"
+        "`source_chunk_ids` liệt kê các chunk ID trích dẫn thực tế để hệ thống lưu vết.\n"
+        f"{COMMON_RULES}\n"
         f"Nguồn nội dung bài học (kịch bản & slide trang {page_from}–{page_to}):\n"
         f"{excerpts(context_parts)}\n\n"
+        f"{existing}"
         'Return strict JSON:\n{"questions":[' + kind.item_json + "]}"
     )
     return Prompt(
-        name="micro_quiz_generation",
+        name="micro_quiz_generation_topup" if existing_questions else "micro_quiz_generation",
         system=json_system(
             "You are a Vietnamese university assessment specialist writing concise micro-learning quiz questions strictly scoped to the provided lesson content."
         ),
@@ -355,9 +365,10 @@ def micro_quiz_verification(
             "- `supported`: CẢ câu hỏi, đáp án đúng VÀ phần giải thích đều được dạy rõ ràng trong nguồn trên, và đáp án nhiễu không đúng.\n"
             "- `contradicted`: sai kiến thức so với nguồn hoặc đáp án/nhiễu bị ngược.\n"
             "- `not_enough_evidence`: câu hỏi lấn sang khái niệm KHÔNG có trong kịch bản/dải trang slide này (ví dụ mượn ý từ LO chung chưa dạy) hoặc nguồn không đủ chứng minh đáp án.\n\n"
+            f"Tiêu chí riêng của kiểu câu này:\n{kind.verdicts}\n"
             f"{kind.check_subject}:\n{rendered}\n\n"
             "Return strict JSON evaluating EVERY question index:\n"
-            f'{{"verdicts":[{kind.verdicts}]}}'
+            f"{VERDICTS_JSON}"
         ),
     )
 
@@ -376,12 +387,14 @@ def micro_quiz_regeneration(
         name="micro_quiz_regeneration",
         system=json_system("You are an assessment writer fixing one rejected micro-quiz question."),
         user=(
-            f"Câu hỏi ({kind.regen_subject}) dưới đây bị loại vì chưa bám đúng nội dung bài học trang {page_from}–{page_to}. "
-            f"Hãy viết lại sao cho bám sát hoàn toàn nguồn dưới đây; {kind.regen_freedom}.\n"
+            f"Câu hỏi ({kind.regen_subject}) dưới đây bị loại (lý do ở cuối). Bài học thuộc trang {page_from}–{page_to}. "
+            f"Hãy viết lại để sửa đúng lỗi đã nêu và bám sát hoàn toàn nguồn dưới đây; {kind.regen_freedom}.\n"
             "Lưu ý `explanation` viết tự nhiên cho người học, TUYỆT ĐỐI không nhắc chunk ID, `[1]` hay mức Bloom.\n\n"
             f"Nguồn nội dung bài học:\n{excerpts(context_parts)}\n\n"
             f"{kind.render_rejected(original)}"
             f"Lý do bị loại: {reason}\n\n"
+            f"{kind.rules}"
+            f"{COMMON_RULES}"
             "Return strict JSON for ONE corrected question:\n"
             f"{kind.item_json}"
         ),

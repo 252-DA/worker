@@ -70,3 +70,185 @@ def assert_store_made_no_writes(store) -> None:
     """
     writes = [name for name, _args, _kwargs in store.method_calls if name.startswith(_WRITER_PREFIXES)]
     assert writes == [], f"use case gọi hàm ghi của store: {writes}"
+
+
+# ---------------------------------------------------------------------------
+# LLM giả cho luồng sinh quiz: trả lời theo loại prompt (nhận ra qua system prompt)
+# ---------------------------------------------------------------------------
+
+import json as _json
+import re as _re
+from unittest.mock import MagicMock as _MagicMock
+
+from document_chunk.shared.result import Err as _Err
+
+_SOLVE_BLOCK = _re.compile(r"^\[(\d+)\] \(([^)]*)\)\n(.*?)(?=^\[\d+\] \(|\n\nAnswer every question)", _re.M | _re.S)
+_OPTION = _re.compile(r"^([A-F])\. (.*)$")
+_REVIEW_STEM = _re.compile(r"^\[(\d+)\] (?:Question|Statement|Sentence): (.*)$", _re.M)
+
+KIND_GENERATE = "generate"
+KIND_REGENERATE = "regenerate"
+KIND_SOLVE = "solve"
+KIND_REVIEW = "review"
+KIND_MICRO_VERIFY = "micro_verify"
+KIND_REPAIR = "repair"
+
+
+def prompt_kind(system: str | None) -> str:
+    s = system or ""
+    if "taking a quiz" in s:
+        return KIND_SOLVE
+    if "strict reviewer of university assessment items" in s:
+        return KIND_REVIEW
+    if "fact-checking verifier" in s:
+        return KIND_MICRO_VERIFY
+    if "fixing one rejected" in s:
+        return KIND_REGENERATE
+    if "repair" in s.lower():
+        return KIND_REPAIR
+    return KIND_GENERATE
+
+
+def _key_texts(item: dict) -> list[str]:
+    if "correct_index" in item:
+        return [item["choices"][item["correct_index"]]]
+    if "correct_indices" in item:
+        return [item["choices"][i] for i in item["correct_indices"]]
+    if "is_true" in item:
+        return ["Đúng" if item["is_true"] else "Sai"]
+    if "accepted_answers" in item:
+        return [item["accepted_answers"][0]]
+    return []
+
+
+def _as_result(value):
+    if hasattr(value, "is_err"):
+        return value
+    if isinstance(value, Exception):
+        return _Err(value)
+    if isinstance(value, (dict, list)):
+        return Ok(_json.dumps(value, ensure_ascii=False))
+    return Ok(value)
+
+
+class QuizLlm:
+    """
+    ``ILLMClient`` giả cho quiz. ``batches``/``rewrites`` được trả lần lượt cho
+    prompt sinh/sửa (dict hoặc chuỗi JSON); hết kịch bản thì trả lỗi. Giám khảo
+    mặc định tự giải ĐÚNG theo đáp án của các câu đã phát ra và chấm mọi câu
+    ``supported``. Truyền ``review``/``solve``/``micro_verdict`` (hàm nhận
+    (stem, prompt) hoặc prompt) để đổi hành vi; trả Exception để giả lỗi.
+    """
+
+    def __init__(self, *, model_id="writer-model", batches=(), rewrites=(), review=None,
+                 solve=None, micro_verdict=None, usage=None):
+        self.mock = as_llm_client(_MagicMock())
+        if usage:
+            # Token theo loại lời gọi: {"generate": LLMUsage(...), ...}.
+            def _with_usage(prompt, system=None):
+                result = self.mock.generate(prompt, system=system)
+                if result.is_err():
+                    return result
+                return Ok((result.unwrap(), usage.get(prompt_kind(system), LLMUsage())))
+
+            self.mock.generate_with_usage.side_effect = _with_usage
+        self.mock.model_id = model_id
+        self.batches = list(batches)
+        self.rewrites = list(rewrites)
+        self.review = review
+        self.solve = solve
+        self.micro_verdict = micro_verdict
+        self.keys: dict[str, list[str]] = {}
+        self.calls: list[str] = []
+        self.prompts: list[tuple[str, str]] = []
+        self.mock.generate.side_effect = self._route
+
+    def _remember(self, payload):
+        data = _json.loads(payload) if isinstance(payload, str) else payload
+        items = data.get("questions", [data]) if isinstance(data, dict) else []
+        for item in items:
+            if isinstance(item, dict) and "question" in item:
+                self.keys[item["question"].strip()] = _key_texts(item)
+
+    def _route(self, prompt, system=None):
+        kind = prompt_kind(system)
+        self.calls.append(kind)
+        self.prompts.append((kind, prompt))
+        if kind == KIND_GENERATE:
+            if not self.batches:
+                return _Err(RuntimeError("no generation batch scripted"))
+            value = self.batches.pop(0)
+            if not isinstance(value, Exception) and not hasattr(value, "is_err"):
+                self._remember(value)
+            return _as_result(value)
+        if kind == KIND_REGENERATE:
+            if not self.rewrites:
+                return _Err(RuntimeError("no rewrite scripted"))
+            value = self.rewrites.pop(0)
+            if not isinstance(value, Exception) and not hasattr(value, "is_err"):
+                self._remember(value)
+            return _as_result(value)
+        if kind == KIND_SOLVE:
+            if callable(self.solve):
+                return _as_result(self.solve(prompt))
+            return Ok(self._solve_by_key(prompt))
+        if kind == KIND_REVIEW:
+            return _as_result(self._review(prompt))
+        if kind == KIND_MICRO_VERIFY:
+            return _as_result(self._micro(prompt))
+        return _Err(RuntimeError("repair not scripted"))
+
+    def _solve_by_key(self, prompt):
+        answers = []
+        for match in _SOLVE_BLOCK.finditer(prompt):
+            idx, mode, body = int(match.group(1)), match.group(2), match.group(3)
+            lines = [l for l in body.strip().split("\n")]
+            options = [(m.group(1), m.group(2)) for m in map(_OPTION.match, lines) if m]
+            stem = "\n".join(l for l in lines if not _OPTION.match(l)).strip()
+            key = self.keys.get(stem, [])
+            if mode.startswith("fill"):
+                selected = key[:1]
+            else:
+                selected = [letter for letter, text in options if text in key]
+            answers.append({"question_index": idx, "selected": selected, "defensible": selected,
+                            "insufficient_source": False, "reason": "giải theo nguồn"})
+        return _json.dumps({"answers": answers}, ensure_ascii=False)
+
+    def _review(self, prompt):
+        reviews = []
+        items = prompt.split("For each item answer:")[0]
+        for match in _REVIEW_STEM.finditer(items):
+            idx, stem = int(match.group(1)), match.group(2).strip()
+            entry = {"question_index": idx, "verdict": "supported", "reason": "ok",
+                     "lo_aligned": True, "lo_reason": "", "assessed_bloom": None,
+                     "bloom_reason": "", "distractors": [], "accept_alternative": False}
+            if callable(self.review):
+                override = self.review(stem, prompt)
+                if isinstance(override, Exception) or hasattr(override, "is_err"):
+                    return override
+                entry.update(override or {})
+            reviews.append(entry)
+        return _json.dumps({"reviews": reviews}, ensure_ascii=False)
+
+    def _micro(self, prompt):
+        verdicts = []
+        for match in _REVIEW_STEM.finditer(prompt):
+            idx, stem = int(match.group(1)), match.group(2).strip()
+            verdict = {"question_index": idx, "verdict": "supported", "reason": "ok"}
+            if callable(self.micro_verdict):
+                override = self.micro_verdict(stem, prompt)
+                if isinstance(override, Exception) or hasattr(override, "is_err"):
+                    return override
+                verdict.update(override or {})
+            verdicts.append(verdict)
+        return _json.dumps({"verdicts": verdicts}, ensure_ascii=False)
+
+
+def mcq(question, choices, correct_index=0, quote="", **extra):
+    """Một câu MCQ_SINGLE như model trả về (kèm câu trích nếu có)."""
+    item = {"question": question, "choices": list(choices), "correct_index": correct_index,
+            "explanation": extra.pop("explanation", "Giải thích."), "difficulty": extra.pop("difficulty", "easy"),
+            "lo_alignment_rationale": extra.pop("lo_alignment_rationale", "Bám LO."),
+            "evidence_quote": quote}
+    item.update(extra)
+    return item

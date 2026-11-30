@@ -8,6 +8,7 @@ from worker.use_cases.generate_curriculum_quiz import GenerateCurriculumQuizUseC
 
 
 def test_module_quiz_uses_only_chapter_documents_and_never_unfiltered_mcp():
+    """MCP được hỏi KÈM danh sách tài liệu; MCP không trả gì thì đường tại chỗ cũng lọc đúng tài liệu."""
     store = MagicMock()
     mcp = MagicMock()
     store.list_chunks_for_lo.return_value = Ok([
@@ -20,7 +21,7 @@ def test_module_quiz_uses_only_chapter_documents_and_never_unfiltered_mcp():
     assert ids == ["right"]
     assert document == "chapter1"
     assert all("Wrong chapter" not in p for p in parts)
-    mcp.retrieve_quiz_context.assert_not_called()
+    assert mcp.retrieve_quiz_context.call_args.kwargs["source_document_ids"] == ["chapter1"]
 
 
 def test_explicit_empty_source_scope_cannot_fall_back_to_another_chapter():

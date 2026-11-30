@@ -554,7 +554,8 @@ def _real_use_case_container(content_type, question_type="MCQ_SINGLE"):
     ])
     llm = as_llm_client(MagicMock())
     llm.model_id = "writer-model"
-    tail = {"explanation": "Theo slide.", "difficulty": "easy", "source_chunk_ids": [_CHUNK]}
+    tail = {"explanation": "Theo slide.", "difficulty": "easy", "source_chunk_ids": [_CHUNK],
+            "evidence_quote": "Cây n đỉnh có n-1 cạnh; Dijkstra cần trọng số không âm."}
     questions = {
         "MCQ_SINGLE": {"question": "Dijkstra cần gì?", "choices": ["Không âm", "Âm", "Bằng 0", "Tuỳ ý"],
                        "correct_index": 0},
@@ -566,10 +567,9 @@ def _real_use_case_container(content_type, question_type="MCQ_SINGLE"):
                          "rubric": ["Nêu quy nạp"]},
     }
     if content_type == "quiz":
-        llm.generate.side_effect = [
-            Ok(json.dumps({"questions": [{**questions[question_type], **tail}]}, ensure_ascii=False)),
-            Ok('{"verdicts":[{"question_index":0,"verdict":"supported","reason":"Khớp nguồn"}]}'),
-        ]
+        from tests.support import QuizLlm
+
+        llm = QuizLlm(batches=[{"questions": [{**questions[question_type], **tail}]}]).mock
     else:
         card = {"title": "Cây", "key_insight": "Cây n đỉnh có n-1 cạnh.", "bullets": ["Liên thông"],
                 "example": None, "misconception": None, "check_question": "Bao nhiêu cạnh?",

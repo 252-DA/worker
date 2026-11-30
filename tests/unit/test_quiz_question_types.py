@@ -10,14 +10,16 @@ from document_chunk.domain.ports.metadata_store import (
 )
 from document_chunk.shared.result import Ok
 from worker.prompts import curriculum_quiz as prompts
+from tests.support import KIND_GENERATE, KIND_REVIEW, KIND_SOLVE, QuizLlm
 from worker.use_cases.generate_curriculum_quiz import (
     GenerateCurriculumQuizRequest,
     GenerateCurriculumQuizUseCase,
 )
 
 LO_ID = "course-001:L.O.1.1"
+_SOURCE = "Cây là đồ thị liên thông không chu trình, n đỉnh có n-1 cạnh."
 _TAIL = {"explanation": "Theo slide.", "difficulty": "easy", "lo_alignment_rationale": "r",
-         "source_chunk_ids": ["chunk-001"]}
+         "evidence_quote": _SOURCE, "source_chunk_ids": ["chunk-001"]}
 
 # Kiểu câu → (một câu model trả về, kỳ vọng options/correct_answer lưu xuống).
 CASES = {
@@ -60,55 +62,65 @@ def _store(mock_metadata_store):
     ))
     mock_metadata_store.list_chunks_for_lo.return_value = Ok([
         StoredChunkMetadata(chunk_id="chunk-001", document_id="doc-001", chunk_index=0,
-                            content_text="Cây là đồ thị liên thông không chu trình, n đỉnh có n-1 cạnh.")
+                            content_text=_SOURCE)
     ])
     return mock_metadata_store
 
 
-def _run(store, llm, question_type, item):
-    llm.generate.side_effect = [
-        Ok(json.dumps({"questions": [{**item, **_TAIL}]}, ensure_ascii=False)),
-        Ok('{"verdicts":[{"question_index":0,"verdict":"supported","reason":""}]}'),
-    ]
-    return GenerateCurriculumQuizUseCase(metadata_store=store, llm_client=llm).execute(
+def _run(store, question_type, item):
+    llm = QuizLlm(batches=[{"questions": [{**item, **_TAIL}]}])
+    result = GenerateCurriculumQuizUseCase(metadata_store=store, llm_client=llm.mock).execute(
         GenerateCurriculumQuizRequest(course_id="course-001", target_kind="lo", target_code="L.O.1.1",
                                       count=1, question_type=question_type)
     )
+    return result, llm
+
+
+# Lượt 1 tự giải: hai thứ tự cho câu có phương án, một lần cho điền khuyết, bỏ qua tự luận.
+_JUDGE_CALLS = {
+    "MCQ_MULTI": [KIND_SOLVE, KIND_SOLVE, KIND_REVIEW],
+    "TRUE_FALSE": [KIND_SOLVE, KIND_SOLVE, KIND_REVIEW],
+    "FILL_BLANK": [KIND_SOLVE, KIND_REVIEW],
+    "SHORT_ANSWER": [KIND_REVIEW],
+}
 
 
 @pytest.mark.parametrize("question_type", sorted(CASES))
-def test_each_type_is_generated_verified_and_stored(question_type, mock_metadata_store, mock_llm_client):
+def test_each_type_is_generated_verified_and_stored(question_type, mock_metadata_store):
     store = _store(mock_metadata_store)
     item, expected = CASES[question_type]
 
-    result = _run(store, mock_llm_client, question_type, item)
+    result, llm = _run(store, question_type, item)
 
     assert result.is_ok(), result
     [stored] = result.unwrap().items
     assert stored.question_type == question_type
+    assert stored.verification.status == "VERIFIED"
     assert expected(stored), stored
-    generation_prompt, verification_prompt = (c.args[0] for c in mock_llm_client.generate.call_args_list)
+    assert llm.calls == [KIND_GENERATE, *_JUDGE_CALLS[question_type]]
+    generation_prompt = llm.prompts[0][1]
+    review_prompt = llm.prompts[-1][1]
     assert prompts._KINDS[question_type].rules in generation_prompt
-    assert prompts._KINDS[question_type].check_subject in verification_prompt
+    assert prompts._KINDS[question_type].check_subject in review_prompt
 
 
-def test_quiz_id_includes_type_so_types_do_not_overwrite_each_other(mock_metadata_store, mock_llm_client):
+def test_quiz_id_includes_type_so_types_do_not_overwrite_each_other(mock_metadata_store):
     store = _store(mock_metadata_store)
     ids = []
     for question_type, item in (("TRUE_FALSE", {"question": "Q", "is_true": True}),
                                 ("SHORT_ANSWER", {"question": "Q", "model_answer": "M", "rubric": ["R"]})):
-        result = _run(store, mock_llm_client, question_type, item)
+        result, _ = _run(store, question_type, item)
         ids.append(result.unwrap().items[0].question_id)
     assert ids[0] != ids[1]
 
 
-def test_fill_blank_without_a_blank_is_rejected_by_the_schema(mock_metadata_store, mock_llm_client):
+def test_fill_blank_without_a_blank_is_rejected_by_the_schema(mock_metadata_store):
     store = _store(mock_metadata_store)
-    bad = Ok(json.dumps({"questions": [{"question": "Không có chỗ trống", "accepted_answers": ["x"], **_TAIL}]}))
-    # Lần sinh, rồi lần sửa JSON cũng trả lại đúng nội dung hỏng.
-    mock_llm_client.generate.side_effect = [bad, bad]
+    bad = {"questions": [{"question": "Không có chỗ trống", "accepted_answers": ["x"], **_TAIL}]}
+    # Không câu nào hợp lệ: một lần sửa JSON (kịch bản không trả) rồi báo lỗi.
+    llm = QuizLlm(batches=[bad])
 
-    result = GenerateCurriculumQuizUseCase(metadata_store=store, llm_client=mock_llm_client).execute(
+    result = GenerateCurriculumQuizUseCase(metadata_store=store, llm_client=llm.mock).execute(
         GenerateCurriculumQuizRequest(course_id="course-001", target_kind="lo", target_code="L.O.1.1",
                                       count=1, question_type="FILL_BLANK")
     )
@@ -126,13 +138,13 @@ def test_unknown_type_fails_before_calling_the_model(mock_metadata_store, mock_l
     mock_llm_client.generate.assert_not_called()
 
 
-def test_multi_answer_must_leave_a_wrong_choice(mock_metadata_store, mock_llm_client):
+def test_multi_answer_must_leave_a_wrong_choice(mock_metadata_store):
     store = _store(mock_metadata_store)
-    all_correct = Ok(json.dumps({"questions": [{"question": "Q", "choices": ["a", "b", "c", "d"],
-                                                "correct_indices": [0, 1, 2, 3], **_TAIL}]}))
-    mock_llm_client.generate.side_effect = [all_correct, all_correct]
+    all_correct = {"questions": [{"question": "Q", "choices": ["a", "b", "c", "d"],
+                                  "correct_indices": [0, 1, 2, 3], **_TAIL}]}
+    llm = QuizLlm(batches=[all_correct])
 
-    result = GenerateCurriculumQuizUseCase(metadata_store=store, llm_client=mock_llm_client).execute(
+    result = GenerateCurriculumQuizUseCase(metadata_store=store, llm_client=llm.mock).execute(
         GenerateCurriculumQuizRequest(course_id="course-001", target_kind="lo", target_code="L.O.1.1",
                                       count=1, question_type="MCQ_MULTI")
     )

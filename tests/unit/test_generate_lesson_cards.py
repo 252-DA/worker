@@ -182,10 +182,11 @@ class TestGenerateLessonCards:
         mock_llm_client.generate.side_effect = [
             Ok(_cards_json(_card("AI"), _card("Sai"))),
             Ok(_verdicts("supported", "not_enough_evidence")),
+            # Từ vòng 1 chỉ card vừa sửa được chấm lại (chỉ số 0 của danh sách con).
             Ok(json.dumps(_card("Sai nữa"), ensure_ascii=False)),
-            Ok(_verdicts("supported", "not_enough_evidence")),
+            Ok(_verdicts("not_enough_evidence")),
             Ok(json.dumps(_card("Vẫn sai"), ensure_ascii=False)),
-            Ok(_verdicts("supported", "contradicted")),
+            Ok(_verdicts("contradicted")),
         ]
 
         result = _use_case(store, mock_llm_client).execute(_request(count=2))

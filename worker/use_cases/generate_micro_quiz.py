@@ -1,10 +1,10 @@
 """
 GenerateMicroQuizUseCase — sinh 2–4 câu hỏi củng cố cho một micro-content (B5).
 
-Tái sử dụng hoàn toàn prompt sinh/chấm/sửa câu hỏi, bảng schema theo kiểu câu,
-``answer_layout`` / ``answer_key_problem`` và vòng ``verify_and_refine`` của
-``GenerateCurriculumQuizUseCase``, nhưng thu hẹp nguồn vào đúng dải trang
-[source_page_from, source_page_to] (kèm kịch bản video nếu đã có).
+Dùng chung với quiz theo LO: bảng kiểu câu, đọc schema từng câu, luật bằng
+code và câu trích nguyên văn, vòng ``verify_and_refine`` và sinh bù; nhưng thu
+hẹp nguồn vào đúng dải trang [source_page_from, source_page_to] (kèm kịch bản
+video nếu đã có) và giữ giám khảo một lượt theo phạm vi trang.
 """
 from __future__ import annotations
 
@@ -30,9 +30,12 @@ from worker.use_cases.shared.chunk_text import (
 )
 from worker.use_cases.shared.generated_content import GeneratedQuizItem, RejectedDraft
 from worker.use_cases.shared.llm_role import LlmRole
+from worker.use_cases.shared.question_batch import QuestionBatch, generate_question_batch
+from worker.use_cases.shared.quiz_items import distractor_rationales, quote_sources
+from worker.use_cases.shared.quiz_pipeline import run_quiz_pipeline
+from worker.use_cases.shared.quiz_rules import warning_findings, with_rule_checks
 from worker.use_cases.shared.quiz_schema import (
     QUESTION_MODELS,
-    CurriculumQuizPayload,
     QuestionBase,
     QuizVerificationPayload,
     answer_key_problem,
@@ -88,6 +91,15 @@ def _sanitize_explanation(text: str) -> str:
     if cleaned and cleaned[0].islower():
         cleaned = cleaned[0].upper() + cleaned[1:]
     return cleaned
+
+
+def _clean(q: QuestionBase) -> QuestionBase:
+    """
+    Làm sạch lời giải NGAY khi nhận từ model, trước luật bằng code: luật tham
+    chiếu ngữ cảnh chỉ nên chặn những gì việc làm sạch không gỡ được.
+    """
+    cleaned = _sanitize_explanation(q.explanation)
+    return q if not cleaned or cleaned == q.explanation else q.model_copy(update={"explanation": cleaned})
 
 
 class _UsageAccumulator:
@@ -157,10 +169,12 @@ class GenerateMicroQuizUseCase:
         llm_profile: str | None = None,
         verifier: LlmRole | None = None,
         max_verification_retries: int = 2,
+        regenerator: LlmRole | None = None,
     ) -> None:
         self._metadata_store = metadata_store
         self._writer = LlmRole(client=llm_client, provider=llm_provider, profile=llm_profile)
         self._verifier = verifier or self._writer
+        self._regenerator = regenerator or self._writer
         self._max_verification_retries = max_verification_retries
 
     def execute(
@@ -172,7 +186,9 @@ class GenerateMicroQuizUseCase:
         page_to = max(page_from, int(request.page_to or page_from))
 
         course_title, lo_code, lo_vi, lo_en = self._resolve_curriculum_labels(request)
-        context_parts, source_chunk_ids = self._build_context(request, page_from=page_from, page_to=page_to)
+        context_parts, source_chunk_ids, chunk_texts = self._build_context(
+            request, page_from=page_from, page_to=page_to
+        )
         if not context_parts or not source_chunk_ids:
             return Err(
                 ProcessingError(
@@ -186,66 +202,90 @@ class GenerateMicroQuizUseCase:
         writer_model = self._writer.client.model_id
         judge_model = self._verifier.client.model_id
 
+        regenerator_model = self._regenerator.client.model_id
+
         for question_type, sub_count in _allocate_counts(count, request.question_types):
             question_model, schema_name = QUESTION_MODELS[question_type]
-            payload_model = CurriculumQuizPayload[question_model]  # type: ignore[valid-type]
 
-            gen_prompt = micro_prompts.micro_quiz_generation(
-                course_title=course_title,
-                topic_title=request.topic_title or f"Trang {page_from}–{page_to}",
-                topic_summary=request.topic_summary,
-                page_from=page_from,
-                page_to=page_to,
-                lo_code=lo_code,
-                lo_vi=lo_vi,
-                lo_en=lo_en,
-                count=sub_count,
-                context_parts=context_parts,
-                question_type=question_type,
-            )
-            started = time.monotonic()
-            usage = _UsageAccumulator()
-            gen_res = generate_structured_payload(
-                llm_client=self._writer.client,
-                prompt=gen_prompt.user,
-                system=gen_prompt.system,
-                schema_model=payload_model,
-                repair_schema_name=f"MicroQuiz{schema_name}s",
-                on_usage=usage,
-            )
-            self._log_usage(
-                role=self._writer,
-                use_case=f"micro_quiz_{question_type.lower()}",
-                status=_USAGE_OK if gen_res.is_ok() else _USAGE_ERROR,
-                latency_ms=int((time.monotonic() - started) * 1000),
-                trace_id=trace_id,
-                course_id=request.course_id,
-                usage=usage.total,
-            )
-            if gen_res.is_err():
-                return Err(gen_res.error)
+            def generate(
+                n: int, existing: list[str], question_type: str = question_type,
+                question_model: type[QuestionBase] = question_model, schema_name: str = schema_name,
+            ) -> Result[QuestionBatch, Exception]:
+                gen_prompt = micro_prompts.micro_quiz_generation(
+                    course_title=course_title,
+                    topic_title=request.topic_title or f"Trang {page_from}–{page_to}",
+                    topic_summary=request.topic_summary,
+                    page_from=page_from,
+                    page_to=page_to,
+                    lo_code=lo_code,
+                    lo_vi=lo_vi,
+                    lo_en=lo_en,
+                    count=n,
+                    context_parts=context_parts,
+                    question_type=question_type,
+                    existing_questions=existing,
+                )
+                started = time.monotonic()
+                usage = _UsageAccumulator()
+                gen_res = generate_question_batch(
+                    llm_client=self._writer.client,
+                    prompt=gen_prompt.user,
+                    system=gen_prompt.system,
+                    question_model=question_model,
+                    schema_name=f"MicroQuiz{schema_name}",
+                    on_usage=usage,
+                )
+                self._log_usage(
+                    role=self._writer,
+                    use_case=f"micro_quiz_{question_type.lower()}" + ("_topup" if existing else ""),
+                    status=_USAGE_OK if gen_res.is_ok() else _USAGE_ERROR,
+                    latency_ms=int((time.monotonic() - started) * 1000),
+                    trace_id=trace_id,
+                    course_id=request.course_id,
+                    usage=usage.total,
+                )
+                if gen_res.is_err():
+                    return gen_res
+                batch = gen_res.unwrap()
+                return Ok(QuestionBatch(
+                    questions=[_clean(q) for q in batch.questions],
+                    schema_rejects=batch.schema_rejects,
+                ))
 
-            raw_questions: list[QuestionBase] = list(gen_res.unwrap().questions[:sub_count])
-            refined = self._verify_and_refine(
-                questions=raw_questions,
-                context_parts=context_parts,
-                page_from=page_from,
-                page_to=page_to,
-                trace_id=trace_id,
-                course_id=request.course_id,
-                question_type=question_type,
-                schema=(question_model, schema_name),
-            )
-            for r in refined.rejected:
-                all_rejected.append(
-                    RejectedDraft(reason=r.reason, regeneration_attempts=r.regeneration_attempts)
+            def refine(
+                questions: list[QuestionBase], question_type: str = question_type,
+                question_model: type[QuestionBase] = question_model, schema_name: str = schema_name,
+            ) -> RefineResult[QuestionBase]:
+                return self._verify_and_refine(
+                    questions=questions,
+                    context_parts=context_parts,
+                    chunk_texts=chunk_texts,
+                    page_from=page_from,
+                    page_to=page_to,
+                    trace_id=trace_id,
+                    course_id=request.course_id,
+                    question_type=question_type,
+                    schema=(question_model, schema_name),
                 )
 
+            pipeline_res = run_quiz_pipeline(
+                count=sub_count,
+                generate=generate,
+                refine=refine,
+                log_prefix="generate_micro_quiz",
+                trace_id=trace_id,
+            )
+            if pipeline_res.is_err():
+                return Err(pipeline_res.error)
+            pipeline = pipeline_res.unwrap()
+            all_rejected.extend(pipeline.rejected)
+            kept_entries = pipeline.kept[:sub_count]
+
             targets = balanced_positions(
-                len(refined.kept),
+                len(kept_entries),
                 seed=f"{request.micro_content_id}|{question_type}",
             )
-            for idx, kept in enumerate(refined.kept):
+            for idx, kept in enumerate(kept_entries):
                 q = kept.item
                 qid = str(
                     uuid.uuid5(
@@ -255,7 +295,6 @@ class GenerateMicroQuizUseCase:
                 )
                 if qid in seen_ids:
                     continue
-                valid_cids = tuple(c for c in q.source_chunk_ids if c in source_chunk_ids)
                 choices, correct_index, correct_answer = answer_layout(
                     q, question_type, seed=qid, target_index=targets[idx]
                 )
@@ -271,6 +310,9 @@ class GenerateMicroQuizUseCase:
                     )
                     continue
                 seen_ids.add(qid)
+                source_ids, inferred, quote_evidence = quote_sources(
+                    q, chunk_ids=source_chunk_ids, texts=chunk_texts
+                )
                 all_items.append(
                     GeneratedQuizItem(
                         question_id=qid,
@@ -279,13 +321,21 @@ class GenerateMicroQuizUseCase:
                         choices=tuple(choices),
                         correct_index=correct_index,
                         correct_answer=correct_answer,
-                        explanation=_sanitize_explanation(q.explanation),
+                        explanation=q.explanation,
                         bloom_level=2,
-                        source_chunk_ids=valid_cids or tuple(source_chunk_ids[:3]),
+                        source_chunk_ids=source_ids,
                         model_id=writer_model,
                         judge_model=judge_model,
                         verification=kept.verification,
                         difficulty=q.difficulty,
+                        regenerator_model=regenerator_model,
+                        lo_alignment_rationale=q.lo_alignment_rationale,
+                        source_ids_inferred=inferred,
+                        extra_evidence={
+                            **quote_evidence,
+                            "distractor_rationales": distractor_rationales(q),
+                            "warnings": [f.to_dict() for f in warning_findings(q, question_type)],
+                        },
                     )
                 )
 
@@ -338,9 +388,11 @@ class GenerateMicroQuizUseCase:
         *,
         page_from: int,
         page_to: int,
-    ) -> tuple[list[str], list[str]]:
+    ) -> tuple[list[str], list[str], dict[str, str]]:
+        """(đoạn đã đánh số, chunk_id, text gốc theo chunk_id để kiểm câu trích)."""
         parts: list[str] = []
         chunk_ids: list[str] = []
+        texts: dict[str, str] = {}
 
         raw_chunks: list[tuple[str, int | None, str]] = []
         if request.source_chunks:
@@ -361,6 +413,7 @@ class GenerateMicroQuizUseCase:
         for idx, (cid, pno, content) in enumerate(raw_chunks, start=1):
             parts.append(f"[{idx}] (chunk_id={cid}, page={pno or 'n/a'})\n{content}")
             chunk_ids.append(cid)
+            texts[cid] = content
 
         # Thêm lời giảng đã duyệt của kịch bản để câu hỏi bám mạch video, giữ chunk_id thật cho citation.
         scenes = (request.script or {}).get("scenes") if isinstance(request.script, dict) else None
@@ -388,19 +441,23 @@ class GenerateMicroQuizUseCase:
                         f"[1] (chunk_id={fallback_cid}, page={page_from})\n"
                         + "\n".join(script_lines)
                     )
+                    texts[fallback_cid] = "\n".join(script_lines)
                 else:
                     parts.append(
                         f"[Kịch bản video đã soạn — chunk_id={chunk_ids[0]}]\n"
                         + "\n".join(script_lines)
                     )
+                    # Câu trích có thể lấy từ lời giảng: ghép vào text của chunk mang id đó.
+                    texts[chunk_ids[0]] = texts.get(chunk_ids[0], "") + "\n" + "\n".join(script_lines)
 
-        return parts, chunk_ids
+        return parts, chunk_ids, texts
 
     def _verify_and_refine(
         self,
         *,
         questions: list[QuestionBase],
         context_parts: list[str],
+        chunk_texts: dict[str, str] | None = None,
         page_from: int = 1,
         page_to: int = 1,
         trace_id: str,
@@ -408,7 +465,7 @@ class GenerateMicroQuizUseCase:
         question_type: str,
         schema: tuple[type[QuestionBase], str],
     ) -> RefineResult[QuestionBase]:
-        def judge(current: list[QuestionBase]) -> dict[int, JudgeVerdict] | None:
+        def llm_judge(current: list[QuestionBase]) -> dict[int, JudgeVerdict] | None:
             prompt = micro_prompts.micro_quiz_verification(
                 page_from=page_from,
                 page_to=page_to,
@@ -454,7 +511,7 @@ class GenerateMicroQuizUseCase:
             started = time.monotonic()
             usage = _UsageAccumulator()
             res = generate_structured_payload(
-                llm_client=self._writer.client,
+                llm_client=self._regenerator.client,
                 prompt=prompt.user,
                 system=prompt.system,
                 schema_model=schema_model,
@@ -462,7 +519,7 @@ class GenerateMicroQuizUseCase:
                 on_usage=usage,
             )
             self._log_usage(
-                role=self._writer,
+                role=self._regenerator,
                 use_case=f"micro_quiz_regen_{question_type.lower()}",
                 status=_USAGE_OK if res.is_ok() else _USAGE_ERROR,
                 latency_ms=int((time.monotonic() - started) * 1000),
@@ -470,8 +527,12 @@ class GenerateMicroQuizUseCase:
                 course_id=course_id,
                 usage=usage.total,
             )
-            return None if res.is_err() else res.unwrap()
+            return None if res.is_err() else _clean(res.unwrap())
 
+        # Luật bằng code và câu trích chạy trước giám khảo, như quiz theo LO.
+        judge = with_rule_checks(
+            llm_judge, question_type=question_type, chunk_texts=chunk_texts or {}
+        )
         return verify_and_refine(
             questions,
             judge=judge,
