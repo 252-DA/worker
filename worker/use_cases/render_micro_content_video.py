@@ -238,6 +238,22 @@ class RenderMicroContentVideoUseCase:
                         )
                         duration = float(tts_result.duration_seconds)
                         scene_cues.append(list(tts_result.cues))
+                        if getattr(tts_result, "fallback_used", False):
+                            tts_provider = str(getattr(tts_result, "provider", "fallback") or "fallback").upper()
+                            tts_reason = (
+                                getattr(tts_result, "fallback_reason", None)
+                                or f"Giọng đọc chính Edge TTS lỗi; đã dùng giọng dự phòng {tts_provider}"
+                            )
+                            fallbacks.append(
+                                {
+                                    "scene_index": idx,
+                                    "title": title,
+                                    "requested_visual_mode": str(scene.get("visual_mode") or "SLIDE_STATIC").upper(),
+                                    "fallback_mode": f"TTS_{tts_provider}",
+                                    "error_category": "TTS_FALLBACK",
+                                    "reason": tts_reason,
+                                }
+                            )
                     else:
                         duration = await self.tts_client.synthesize(
                             text=tts_text,
@@ -299,6 +315,7 @@ class RenderMicroContentVideoUseCase:
                                 if isinstance(scene.get("manim_params"), dict)
                                 else None,
                                 custom_source_code=scene.get("manim_source_code"),
+                                course_id=request.course_id,
                             )
                             gen_res = await self.manim_generator.generate_scene_clip(
                                 gen_req, local_gen_clip

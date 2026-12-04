@@ -20,6 +20,9 @@ logger = get_logger(__name__)
 class SynthesisResult:
     duration_seconds: float
     cues: list[SubtitleCue]
+    provider: str = "edge_tts"
+    fallback_used: bool = False
+    fallback_reason: str | None = None
 
 
 class TtsClient(ABC):
@@ -276,7 +279,15 @@ class EdgeTtsClient(TtsClient):
                         duration=duration,
                         edge_error=str(last_error),
                     )
-                    return SynthesisResult(duration_seconds=duration, cues=[])
+                    return SynthesisResult(
+                        duration_seconds=duration,
+                        cues=[],
+                        provider="google_translate_tts",
+                        fallback_used=True,
+                        fallback_reason=(
+                            f"Edge TTS lỗi ({last_error}); tự động dùng giọng dự phòng Google Translate TTS"
+                        ),
+                    )
                 except Exception as g_err:
                     logger.warning("edge_tts.google_tts_fallback_failed", error=str(g_err))
 
@@ -286,11 +297,18 @@ class EdgeTtsClient(TtsClient):
                 logger.error("edge_tts.failed", voice=voice, error=str(exc))
                 raise RuntimeError(f"Edge TTS failed ({voice}): {exc}") from exc
             logger.warning("edge_tts.failed_fallback_to_mock", voice=voice, error=str(exc))
+            last_fallback_exc = exc
 
         if self._fallback is None:
             raise RuntimeError(f"Edge TTS failed ({voice})")
         dur = await self._fallback.synthesize(clean_text, output_path, voice)
-        return SynthesisResult(duration_seconds=dur, cues=[])
+        return SynthesisResult(
+            duration_seconds=dur,
+            cues=[],
+            provider="mock_tts",
+            fallback_used=True,
+            fallback_reason=f"Edge TTS lỗi ({last_fallback_exc}); tự động dùng giọng giả lập MockTtsClient",
+        )
 
     async def synthesize(self, text: str, output_path: str, voice: str = "vi-VN-HoaiMyNeural") -> float:
         result = await self.synthesize_with_cues(text, output_path, voice=voice)

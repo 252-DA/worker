@@ -101,5 +101,89 @@ async def test_fallback_when_manim_clip_missing():
     print("  -> PASSED: Cơ chế Fallback hoạt động hoàn hảo, hệ thống an toàn 100%!")
 
 
+async def test_google_tts_fallback_is_recorded_in_fallbacks(tmp_path: Path):
+    import sys
+    from worker.services import tts_client as tts_mod
+    from worker.services.tts_client import EdgeTtsClient, SynthesisResult
+
+    async def fake_fail(*args, **kwargs):
+        raise RuntimeError("NoAudioReceived")
+
+    class FakeCommunicate:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def stream(self):
+            raise RuntimeError("NoAudioReceived")
+            yield {}
+
+    fake_edge_mod = MagicMock(Communicate=FakeCommunicate)
+    old_mod = sys.modules.get("edge_tts")
+    sys.modules["edge_tts"] = fake_edge_mod
+    try:
+        orig_fetch = tts_mod._fetch_google_tts_mp3
+        tts_mod._fetch_google_tts_mp3 = lambda text, lang="vi": b"FAKE_MP3"
+        try:
+            client = EdgeTtsClient(allow_fallback=False, allow_google_fallback=True, max_retries_per_voice=1)
+            client._measure_duration = AsyncMock(return_value=3.2)  # type: ignore[method-assign]
+            synth = await client.synthesize_with_cues("Nội dung test", str(tmp_path / "a.mp3"))
+        finally:
+            tts_mod._fetch_google_tts_mp3 = orig_fetch
+    finally:
+        if old_mod is None:
+            sys.modules.pop("edge_tts", None)
+        else:
+            sys.modules["edge_tts"] = old_mod
+
+    assert isinstance(synth, SynthesisResult)
+    assert synth.fallback_used is True
+    assert synth.provider == "google_translate_tts"
+
+    file_storage = MagicMock()
+    file_storage.upload.return_value = Ok("test-video.mp4")
+
+    class DummyTtsClient:
+        async def synthesize_with_cues(self, text: str, output_path: str, voice: str = "vi-VN-HoaiMyNeural"):
+            return synth
+
+        async def synthesize(self, text: str, output_path: str, voice: str = "vi-VN-HoaiMyNeural") -> float:
+            return synth.duration_seconds
+
+    class DummySlideGenerator:
+        width = 1280
+        height = 720
+
+        def generate_slide(self, title: str, bullets, output_path: str, **kwargs) -> str:
+            Path(output_path).write_bytes(b"PNG")
+            return output_path
+
+    class DummyComposer:
+        async def compose_video_with_timeline(self, scenes, work_dir: str, output_mp4_path: str):
+            Path(output_mp4_path).write_bytes(b"mp4-data")
+            return MagicMock(duration_seconds=3.6, scene_durations_seconds=[3.6])
+
+    publisher = DummyPublisher()
+    use_case = RenderMicroContentVideoUseCase(
+        result_publisher=publisher,
+        file_storage=file_storage,
+        tts_client=DummyTtsClient(),  # type: ignore[arg-type]
+        slide_generator=DummySlideGenerator(),  # type: ignore[arg-type]
+        video_composer=DummyComposer(),  # type: ignore[arg-type]
+    )
+    req = RenderMicroContentVideoRequest(
+        micro_content_id="22222222-2222-4222-8222-222222222222",
+        course_id="33333333-3333-4333-8333-333333333333",
+        asset_id="55555555-5555-4555-8555-555555555555",
+        render_id="66666666-6666-4666-8666-666666666666",
+        script={"scenes": [{"title": "Cảnh 1", "narration": "Nội dung test", "visual_mode": "SLIDE_STATIC"}]},
+    )
+    res = await use_case.execute(req)
+    assert res.is_ok()
+    data = res.unwrap()
+    assert data.fallback_used is True
+    assert data.fallbacks and data.fallbacks[0]["error_category"] == "TTS_FALLBACK"
+    assert data.fallbacks[0]["fallback_mode"] == "TTS_GOOGLE_TRANSLATE_TTS"
+
+
 if __name__ == "__main__":
     asyncio.run(test_fallback_when_manim_clip_missing())

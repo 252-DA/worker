@@ -22,6 +22,9 @@ _MANIM_PREVIEW_CACHE_LOCK = Lock()
 _MANIM_PREVIEW_CACHE: OrderedDict[str, dict] = OrderedDict()
 _MANIM_PREVIEW_CACHE_MAX = 24
 _MANIM_PREVIEW_DISK_DIR = os.getenv("MANIM_PREVIEW_CACHE_DIR", "/tmp/manim_preview_cache")
+_PREVIEW_ROLES_LOCK = Lock()
+_PREVIEW_TASK_ROLES = None
+_PREVIEW_METADATA_STORE = None
 
 # 5 mẫu chuẩn mặc định để pre-warm nền, giúp giảng viên bấm "Xem trước" mở tức thì (<50ms)
 _DEFAULT_PREWARM_TEMPLATES: list[tuple[str, list[int]]] = [
@@ -84,17 +87,46 @@ def _probe_video_duration(mp4_path: str) -> float | None:
     return None
 
 
+def _resolve_preview_manim_generator(*, need_llm: bool):
+    from worker.services.manim_generator import (
+        ManimGenerator,
+        build_default_manim_llm_client,
+    )
+
+    if not need_llm:
+        return ManimGenerator(llm_client=None)
+
+    global _PREVIEW_TASK_ROLES, _PREVIEW_METADATA_STORE
+    try:
+        from ai_runtime.catalog import MANIM_CODEGEN
+        from worker.config import get_worker_settings
+        from worker.container import TaskRoles, build_metadata_store, build_model_registry
+
+        with _PREVIEW_ROLES_LOCK:
+            if _PREVIEW_TASK_ROLES is None:
+                settings = get_worker_settings("micro_content_video")
+                _PREVIEW_TASK_ROLES = TaskRoles(build_model_registry(settings))
+                _PREVIEW_METADATA_STORE = build_metadata_store(settings)
+            role = _PREVIEW_TASK_ROLES.role(MANIM_CODEGEN)
+            metadata_store = _PREVIEW_METADATA_STORE
+        return ManimGenerator(
+            llm_client=role.client,
+            llm_provider=role.provider,
+            llm_profile=role.profile,
+            metadata_store=metadata_store,
+        )
+    except Exception as exc:
+        logger.warning("manim_preview.catalog_fallback", error=str(exc))
+        return ManimGenerator(llm_client=build_default_manim_llm_client())
+
+
 def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
     """
     Render nhanh 1 cảnh Manim (360p @ 12fps + --disable_caching + cache RAM/đĩa)
     phục vụ nút "Xem trước cảnh Manim" trên giao diện biên tập web.
     """
     import asyncio
-    from worker.services.manim_generator import (
-        ManimGenerationRequest,
-        ManimGenerator,
-        build_default_manim_llm_client,
-    )
+    from worker.services.manim_generator import ManimGenerationRequest
 
     visual_mode = str(data.get("visual_mode") or "MANIM_TEMPLATE").strip().upper()
     if visual_mode not in ("MANIM_TEMPLATE", "MANIM_AUTO", "MANIM_CUSTOM"):
@@ -114,19 +146,28 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
     bullets = [str(b).strip() for b in raw_bullets if str(b).strip()] if isinstance(raw_bullets, list) else []
     template_name = str(data.get("manim_template") or "").strip().lower() or None
     template_params = data.get("manim_params") if isinstance(data.get("manim_params"), dict) else None
-    custom_source_code = str(data.get("manim_source_code") or "").strip() or None
     no_cache = bool(data.get("no_cache", False))
+    custom_source_code = (
+        None
+        if (visual_mode == "MANIM_AUTO" and no_cache)
+        else (str(data.get("manim_source_code") or "").strip() or None)
+    )
+    course_id = str(data.get("course_id") or "").strip() or None
 
     if visual_mode == "MANIM_CUSTOM" and not custom_source_code:
         return ({"error": "Vui lòng nhập mã nguồn Python Manim trước khi xem trước."}, 400)
     if visual_mode == "MANIM_TEMPLATE" and not template_name:
         template_name = "insertion_sort"
 
-    # Kiểm tra bộ nhớ đệm RAM & đĩa cho chế độ tất định (TEMPLATE & CUSTOM).
+    # Kiểm tra bộ nhớ đệm RAM & đĩa cho chế độ tất định (TEMPLATE, CUSTOM, hoặc AUTO đã khóa mã nguồn).
     # Lưu ý: với MANIM_TEMPLATE, không đưa tiêu đề slide (title) vào khóa cache để đổi tên cảnh
     # hay đổi sang cảnh khác dùng cùng mẫu + mảng vẫn hit cache tức thì!
     cache_key: str | None = None
-    if visual_mode in ("MANIM_TEMPLATE", "MANIM_CUSTOM") and not no_cache:
+    should_check_cache = (
+        visual_mode in ("MANIM_TEMPLATE", "MANIM_CUSTOM")
+        or (visual_mode == "MANIM_AUTO" and bool(custom_source_code))
+    )
+    if should_check_cache and not no_cache:
         cache_obj: dict = {
             "v": 3,
             "visual_mode": visual_mode,
@@ -181,10 +222,11 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
         timeout_seconds=95,
         resolution=(640, 360),
         fps=12,
+        course_id=course_id,
     )
 
-    llm_client = build_default_manim_llm_client() if visual_mode == "MANIM_AUTO" else None
-    generator = ManimGenerator(llm_client=llm_client)
+    need_llm = visual_mode == "MANIM_AUTO" and not custom_source_code
+    generator = _resolve_preview_manim_generator(need_llm=need_llm)
 
     acquired = _MANIM_PREVIEW_SEM.acquire(timeout=90)
     if not acquired:

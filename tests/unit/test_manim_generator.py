@@ -265,3 +265,105 @@ async def test_render_use_case_triggers_fallback_when_manim_auto_fails(tmp_path:
     assert resp.fallbacks is not None and len(resp.fallbacks) == 1
     assert resp.fallbacks[0]["manim_attempts"] == 3
     assert resp.fallbacks[0]["error_category"] == "MANIM_API_ERROR"
+
+
+@pytest.mark.parametrize(
+    "bypass_code",
+    [
+        "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        ().__class__.__base__.__subclasses__()",
+        "from manim.utils import file_ops\nclass GeneratedScene(Scene):\n    def construct(self):\n        _ = file_ops.os.environ",
+        "from manim import *\nclass GeneratedScene(Scene):\n    def construct(self):\n        _ = __builtins__",
+    ],
+)
+def test_ast_guard_blocks_dunder_and_manim_submodule_bypass(bypass_code: str):
+    res = validate_manim_source_code(bypass_code)
+    assert res.valid is False
+    assert res.error_category == "AST_SECURITY_VIOLATION"
+
+
+def test_sandbox_env_strips_worker_secrets(monkeypatch, tmp_path: Path):
+    from worker.services.manim_generator import _build_sandbox_env
+
+    monkeypatch.setenv("SQL__DSN", "postgresql://secret")
+    monkeypatch.setenv("GEMINI_API_KEY", "secret-gemini-key")
+    monkeypatch.setenv("REDIS__PASSWORD", "secret-redis")
+    monkeypatch.setenv("MINIO__SECRET_KEY", "secret-minio")
+    sandbox_env = _build_sandbox_env(str(tmp_path))
+
+    assert "SQL__DSN" not in sandbox_env
+    assert "GEMINI_API_KEY" not in sandbox_env
+    assert "REDIS__PASSWORD" not in sandbox_env
+    assert "MINIO__SECRET_KEY" not in sandbox_env
+    assert sandbox_env["HOME"] == str(tmp_path)
+    assert sandbox_env["TMPDIR"] == str(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_manim_auto_locked_preview_skips_llm_call(tmp_path: Path):
+    """Khi MANIM_AUTO đã có mã nguồn khóa từ xem trước, dựng trực tiếp ở 720p25 không gọi LLM lại."""
+    llm = MagicMock()
+    gen = ManimGenerator(llm_client=llm)
+
+    async def fake_render(code, scene_class_name, request, output_mp4_path):
+        assert request.resolution == (1280, 720)
+        assert request.fps == 25
+        Path(output_mp4_path).write_bytes(b"LOCKED_MP4")
+        return True, None, None
+
+    gen._render_manim_subprocess = fake_render  # type: ignore[method-assign]
+    out_mp4 = str(tmp_path / "locked.mp4")
+    req = ManimGenerationRequest(
+        title="Merge Sort",
+        narration="Đã khóa bản xem trước.",
+        visual_mode="MANIM_AUTO",
+        custom_source_code=VALID_SCENE_CODE,
+    )
+    res = await gen.generate_scene_clip(req, out_mp4)
+    assert res.success is True
+    assert res.tier_used == "AUTO_LOCKED_PREVIEW"
+    assert res.attempts == 1
+    llm.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_manim_auto_records_llm_usage(tmp_path: Path):
+    """Kiểm chứng MANIM_AUTO gọi generate_with_usage và ghi log use_case='manim_codegen'."""
+    from document_chunk.domain.ports.llm_client import ILLMClient, LLMUsage
+
+    llm = MagicMock(spec=ILLMClient)
+    llm.model_id = "gemini-2.5-flash"
+    llm.generate_with_usage.return_value = Ok(
+        (
+            f"```python\n{VALID_SCENE_CODE}\n```",
+            LLMUsage(prompt_tokens=120, completion_tokens=85, cost_usd=0.002),
+        )
+    )
+    meta_store = MagicMock()
+    meta_store.record_llm_usage.return_value = Ok(None)
+
+    gen = ManimGenerator(
+        llm_client=llm,
+        llm_provider="gemini",
+        llm_profile="gemini-2.5-flash",
+        metadata_store=meta_store,
+    )
+
+    async def fake_render(code, scene_class_name, request, output_mp4_path):
+        Path(output_mp4_path).write_bytes(b"AUTO_MP4")
+        return True, None, None
+
+    gen._render_manim_subprocess = fake_render  # type: ignore[method-assign]
+    req = ManimGenerationRequest(
+        title="QuickSort",
+        narration="Minh họa phân hoạch.",
+        course_id="course-123",
+    )
+    res = await gen.generate_scene_clip(req, str(tmp_path / "auto.mp4"))
+    assert res.success is True
+    meta_store.record_llm_usage.assert_called_once()
+    kwargs = meta_store.record_llm_usage.call_args.kwargs
+    assert kwargs["use_case"] == "manim_codegen"
+    assert kwargs["status"] == "OK"
+    assert kwargs["course_id"] == "course-123"
+    assert kwargs["prompt_tokens"] == 120
+    assert kwargs["completion_tokens"] == 85

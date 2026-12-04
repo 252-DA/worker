@@ -20,7 +20,7 @@ from document_chunk.domain.ports.graph_store import IGraphStore
 from document_chunk.domain.ports.metadata_store import IMetadataStore
 from document_chunk.shared.logger import get_logger
 
-from ai_runtime.catalog import ENRICHMENT, QUIZ_GENERATION, QUIZ_VERIFICATION
+from ai_runtime.catalog import ENRICHMENT, MANIM_CODEGEN, QUIZ_GENERATION, QUIZ_VERIFICATION
 
 from worker.config import WorkerSettings, get_worker_settings
 from worker.runtime import build_redis_options
@@ -607,17 +607,32 @@ class MicroContentVideoContainer(BaseWorkerContainer):
 
     def __init__(self, settings: WorkerSettings) -> None:
         super().__init__(settings)
-        from worker.services.manim_generator import ManimGenerator, build_default_manim_llm_client
+        from worker.services.manim_generator import ManimGenerator
         from worker.services.slide_generator import SlideGenerator
         from worker.services.tts_client import get_default_tts_client
         from worker.services.video_composer import VideoComposer
 
         self.file_storage = self._track("file_storage", build_file_storage(settings))
+        self.metadata_store = self._track("metadata_store", build_metadata_store(settings))
         self.result_publisher = self._track("result_publisher", build_result_publisher(settings))
+        self.task_roles = TaskRoles(build_model_registry(settings))
         self.tts_client = get_default_tts_client()
         self.slide_generator = SlideGenerator()
         self.video_composer = VideoComposer()
-        self.manim_generator = ManimGenerator(llm_client=build_default_manim_llm_client())
+        self._ManimGenerator = ManimGenerator
+
+    def _build_manim_generator(self):
+        try:
+            manim_role = self.task_roles.role(MANIM_CODEGEN)
+            return self._ManimGenerator(
+                llm_client=manim_role.client,
+                llm_provider=manim_role.provider,
+                llm_profile=manim_role.profile,
+                metadata_store=self.metadata_store,
+            )
+        except Exception as exc:
+            logger.warning("micro_content_video.manim_role_unavailable", error=str(exc))
+            return self._ManimGenerator(llm_client=None, metadata_store=self.metadata_store)
 
     @property
     def render_micro_content_video_use_case(self):
@@ -629,7 +644,7 @@ class MicroContentVideoContainer(BaseWorkerContainer):
             tts_client=self.tts_client,
             slide_generator=self.slide_generator,
             video_composer=self.video_composer,
-            manim_generator=self.manim_generator,
+            manim_generator=self._build_manim_generator(),
         )
 
 

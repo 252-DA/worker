@@ -19,11 +19,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from document_chunk.domain.ports.llm_client import ILLMClient, LLMUsage
 from document_chunk.shared.logger import get_logger
 from document_chunk.shared.result import Err, Ok, Result
 
@@ -60,6 +63,30 @@ FORBIDDEN_CALLS: frozenset[str] = frozenset(
         "setattr",
         "delattr",
         "breakpoint",
+    }
+)
+
+# Tên thuộc tính module hệ thống và định danh reflection nguy hiểm bị cấm
+FORBIDDEN_ATTR_MODULES: frozenset[str] = frozenset(
+    {
+        "os",
+        "sys",
+        "subprocess",
+        "shutil",
+        "pathlib",
+        "socket",
+        "urllib",
+        "http",
+        "builtins",
+    }
+)
+
+FORBIDDEN_AST_NAMES: frozenset[str] = frozenset(
+    {
+        "__builtins__",
+        "__import__",
+        "__loader__",
+        "__spec__",
     }
 )
 
@@ -105,9 +132,8 @@ class SimpleLLMClient(Protocol):
 
 class EnvGeminiLLMClient:
     """
-    Client gọi trực tiếp Gemini REST API từ biến môi trường GEMINI_API_KEY
-    cho MicroContentVideoContainer (không cần kết nối Postgres theo đúng
-    ranh giới dữ liệu của video worker).
+    Legacy fallback cho script độc lập hoặc test chưa đi qua ai-sdk catalog.
+    Luồng chính của worker phải dùng TaskRoles(MANIM_CODEGEN) trong container.py.
     """
 
     def __init__(self, api_key: str, model: str | None = None) -> None:
@@ -165,6 +191,7 @@ class ManimGenerationRequest:
     timeout_seconds: int = 180
     resolution: tuple[int, int] = (1280, 720)
     fps: int = 25
+    course_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -172,7 +199,7 @@ class ManimGenerationResult:
     success: bool
     clip_path: str | None = None
     source_code: str | None = None
-    tier_used: str = "NONE"  # "TEMPLATE" | "AUTO_LLM" | "CUSTOM" | "NONE"
+    tier_used: str = "NONE"  # "TEMPLATE" | "AUTO_LOCKED_PREVIEW" | "AUTO_LLM" | "CUSTOM" | "NONE"
     attempts: int = 0
     error: str | None = None
     error_category: str | None = None
@@ -197,12 +224,50 @@ def extract_python_code(raw_text: str) -> str:
     return raw_text.strip()
 
 
+def _build_sandbox_env(tmp_dir: str) -> dict[str, str]:
+    """
+    Tạo môi trường biến tối thiểu cho tiến trình con chạy Manim.
+    Loại bỏ toàn bộ secret (SQL__DSN, REDIS__PASSWORD, API keys...) và trỏ
+    HOME/TMP/cache vào thư mục tạm cô lập.
+    """
+    cache_dir = os.path.join(tmp_dir, ".cache")
+    config_dir = os.path.join(tmp_dir, ".config")
+    os.makedirs(cache_dir, exist_ok=True)
+    os.makedirs(config_dir, exist_ok=True)
+    env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": tmp_dir,
+        "TMPDIR": tmp_dir,
+        "TMP": tmp_dir,
+        "TEMP": tmp_dir,
+        "XDG_CACHE_HOME": cache_dir,
+        "XDG_CONFIG_HOME": config_dir,
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
+    }
+    for key in (
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "FONTCONFIG_PATH",
+        "FONTCONFIG_FILE",
+        "SYSTEMROOT",
+        "WINDIR",
+    ):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    return env
+
+
 def validate_manim_source_code(code: str) -> CodeValidationResult:
     """
-    Kiểm tra an toàn tĩnh (AST Guard) trước khi chạy Manim trong subprocess:
+    Kiểm tra an toàn tĩnh (AST Guard) trước khi chạy Manim trong subprocess.
+    Đây chỉ là lớp báo lỗi sớm cho giảng viên — không coi là rào bảo mật
+    thay thế cô lập tiến trình/container:
     1. Kiểm tra cú pháp Python hợp lệ.
-    2. Chặn import ngoài whitelist (os, sys, subprocess, ...).
-    3. Chặn gọi hàm nguy hiểm (eval, exec, open, __import__, ...).
+    2. Chặn import ngoài whitelist (chỉ cho 'manim' cấp cao nhất, không cho submodule nội bộ như manim.utils).
+    3. Chặn gọi hàm nguy hiểm, định danh reflection và truy cập thuộc tính dunder (__...__) / module hệ thống.
     4. Chặn MathTex / Tex (không có LaTeX trong container).
     5. Xác nhận tồn tại ít nhất 1 lớp kế thừa Scene và trả về tên lớp đó.
     """
@@ -228,18 +293,40 @@ def validate_manim_source_code(code: str) -> CodeValidationResult:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root_pkg = alias.name.split(".")[0]
-                if root_pkg not in ALLOWED_IMPORTS:
+                if root_pkg not in ALLOWED_IMPORTS or (root_pkg == "manim" and alias.name != "manim"):
                     return CodeValidationResult(
                         valid=False,
                         error=f"Import bị cấm vì lý do bảo mật: '{alias.name}'",
                         error_category="AST_SECURITY_VIOLATION",
                     )
         elif isinstance(node, ast.ImportFrom):
-            mod = (node.module or "").split(".")[0]
-            if mod not in ALLOWED_IMPORTS:
+            mod_full = node.module or ""
+            mod = mod_full.split(".")[0]
+            if node.level > 0 or mod not in ALLOWED_IMPORTS or (mod == "manim" and mod_full != "manim"):
                 return CodeValidationResult(
                     valid=False,
                     error=f"Import bị cấm vì lý do bảo mật: 'from {node.module} import ...'",
+                    error_category="AST_SECURITY_VIOLATION",
+                )
+        elif isinstance(node, ast.Name):
+            if node.id in FORBIDDEN_AST_NAMES:
+                return CodeValidationResult(
+                    valid=False,
+                    error=f"Định danh bị cấm vì lý do bảo mật: '{node.id}'",
+                    error_category="AST_SECURITY_VIOLATION",
+                )
+        elif isinstance(node, ast.Attribute):
+            attr = node.attr or ""
+            if attr.startswith("__") and attr.endswith("__"):
+                return CodeValidationResult(
+                    valid=False,
+                    error=f"Truy cập thuộc tính nội bộ bị cấm vì lý do bảo mật: '.{attr}'",
+                    error_category="AST_SECURITY_VIOLATION",
+                )
+            if attr in FORBIDDEN_ATTR_MODULES:
+                return CodeValidationResult(
+                    valid=False,
+                    error=f"Truy cập thuộc tính module hệ thống bị cấm vì lý do bảo mật: '.{attr}'",
                     error_category="AST_SECURITY_VIOLATION",
                 )
         elif isinstance(node, ast.Call):
@@ -1255,9 +1342,16 @@ class ManimGenerator:
         self,
         llm_client: SimpleLLMClient | None = None,
         python_bin: str | None = None,
+        *,
+        llm_provider: str = "unknown",
+        llm_profile: str | None = None,
+        metadata_store: Any = None,
     ) -> None:
         self.llm_client = llm_client
         self.python_bin = python_bin or sys.executable
+        self._llm_provider = getattr(llm_client, "provider", None) or llm_provider
+        self._llm_profile = getattr(llm_client, "profile_name", None) or llm_profile
+        self._metadata_store = metadata_store
 
     async def generate_scene_clip(
         self,
@@ -1293,6 +1387,15 @@ class ManimGenerator:
                 request=request,
                 output_mp4_path=output_mp4_path,
                 tier_used="TEMPLATE",
+            )
+
+        # Nhánh 1.5: MANIM_AUTO đã khóa mã nguồn từ bản xem trước thành công của giảng viên -> dựng lại đúng mã đó
+        if mode == "MANIM_AUTO" and request.custom_source_code and request.custom_source_code.strip():
+            return await self._validate_and_render_single(
+                code=request.custom_source_code,
+                request=request,
+                output_mp4_path=output_mp4_path,
+                tier_used="AUTO_LOCKED_PREVIEW",
             )
 
         # Tầng 2: MANIM_AUTO Agent (Coder <-> Error Fixer)
@@ -1359,6 +1462,9 @@ class ManimGenerator:
         last_code: str | None = None
         last_error: str | None = None
         last_category: str | None = None
+        total_usage = LLMUsage()
+        trace_id = str(uuid.uuid4())
+        loop_started = time.monotonic()
 
         for attempt in range(1, max_attempts + 1):
             if attempt == 1:
@@ -1372,11 +1478,19 @@ class ManimGenerator:
                 )
 
             assert self.llm_client is not None
-            llm_res = await asyncio.to_thread(
-                self.llm_client.generate,
-                prompt,
-                MANIM_SYSTEM_PROMPT,
-            )
+            if isinstance(self.llm_client, ILLMClient):
+                llm_res = await asyncio.to_thread(
+                    self.llm_client.generate_with_usage,
+                    prompt,
+                    MANIM_SYSTEM_PROMPT,
+                )
+            else:
+                llm_res = await asyncio.to_thread(
+                    self.llm_client.generate,
+                    prompt,
+                    MANIM_SYSTEM_PROMPT,
+                )
+
             if llm_res.is_err():
                 last_error = f"Lỗi gọi LLM ở lần thử {attempt}: {llm_res.error}"
                 last_category = "LLM_ERROR"
@@ -1387,8 +1501,15 @@ class ManimGenerator:
                 )
                 continue
 
-            raw_response = llm_res.unwrap()
-            code = extract_python_code(raw_response)
+            raw_val = llm_res.unwrap()
+            if isinstance(raw_val, tuple) and len(raw_val) == 2:
+                raw_response, call_usage = raw_val
+                if isinstance(call_usage, LLMUsage):
+                    total_usage = total_usage + call_usage
+            else:
+                raw_response = raw_val
+
+            code = extract_python_code(str(raw_response))
             last_code = code
 
             validation = validate_manim_source_code(code)
@@ -1410,6 +1531,13 @@ class ManimGenerator:
                 output_mp4_path=output_mp4_path,
             )
             if ok:
+                self._log_usage(
+                    status="OK",
+                    latency_ms=int((time.monotonic() - loop_started) * 1000),
+                    trace_id=trace_id,
+                    course_id=request.course_id,
+                    usage=total_usage,
+                )
                 logger.info(
                     "manim_generator.succeeded",
                     tier="AUTO_LLM",
@@ -1437,6 +1565,13 @@ class ManimGenerator:
             if err_cat == "MANIM_UNAVAILABLE":
                 break
 
+        self._log_usage(
+            status="ERROR",
+            latency_ms=int((time.monotonic() - loop_started) * 1000),
+            trace_id=trace_id,
+            course_id=request.course_id,
+            usage=total_usage,
+        )
         return ManimGenerationResult(
             success=False,
             source_code=last_code,
@@ -1445,6 +1580,41 @@ class ManimGenerator:
             error=last_error or "Không thể sinh clip Manim sau số lần thử tối đa",
             error_category=last_category or "UNKNOWN_ERROR",
         )
+
+    def _log_usage(
+        self,
+        *,
+        status: str,
+        latency_ms: int,
+        trace_id: str,
+        course_id: str | None,
+        usage: LLMUsage,
+    ) -> None:
+        if self._metadata_store is None or self.llm_client is None:
+            return
+        model_id = (
+            getattr(self.llm_client, "model_id", None)
+            or getattr(self.llm_client, "_model", None)
+            or self._llm_profile
+            or "unknown"
+        )
+        try:
+            res = self._metadata_store.record_llm_usage(
+                provider=self._llm_provider,
+                model=str(model_id),
+                use_case="manim_codegen",
+                status=status,
+                course_id=course_id,
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                cost_usd=usage.cost_usd,
+                latency_ms=latency_ms,
+                trace_id=trace_id,
+            )
+            if hasattr(res, "is_err") and res.is_err():
+                logger.warning("manim_generator.usage_log_failed", error=str(res.error))
+        except Exception as exc:
+            logger.warning("manim_generator.usage_log_exception", error=str(exc))
 
     def _build_initial_prompt(self, request: ManimGenerationRequest) -> str:
         bullets_str = "\n".join(f"- {b}" for b in request.bullets) if request.bullets else "(Không có)"
@@ -1507,6 +1677,8 @@ class ManimGenerator:
                 scene_class_name,
             ]
 
+            sandbox_env = _build_sandbox_env(tmp_dir)
+
             def _run_sync() -> subprocess.CompletedProcess[str]:
                 return subprocess.run(
                     cmd,
@@ -1516,6 +1688,7 @@ class ManimGenerator:
                     encoding="utf-8",
                     errors="replace",
                     cwd=tmp_dir,
+                    env=sandbox_env,
                     timeout=float(request.timeout_seconds),
                 )
 
