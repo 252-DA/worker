@@ -186,6 +186,31 @@ def build_webvtt_and_timeline(
         narration = str(scene.get("narration") or "").strip()
         raw_page = scene.get("slide_page")
         slide_page = int(raw_page) if isinstance(raw_page, int) and raw_page >= 1 else None
+        raw_cp = scene.get("checkpoint")
+        checkpoint: dict[str, Any] | None = None
+        if isinstance(raw_cp, dict):
+            cp_q = str(raw_cp.get("question") or "").strip()
+            cp_opts = [
+                str(o).strip()
+                for o in (raw_cp.get("options") or [])
+                if str(o).strip()
+            ][:4]
+            cp_idx = raw_cp.get("correct_index")
+            if (
+                cp_q
+                and 2 <= len(cp_opts) <= 4
+                and isinstance(cp_idx, int)
+                and not isinstance(cp_idx, bool)
+                and 0 <= cp_idx < len(cp_opts)
+            ):
+                checkpoint = {
+                    "question": cp_q,
+                    "options": cp_opts,
+                    "correct_index": cp_idx,
+                }
+                cp_exp = str(raw_cp.get("explanation") or "").strip()
+                if cp_exp:
+                    checkpoint["explanation"] = cp_exp
 
         entry: dict[str, Any] = {
             "scene_index": idx,
@@ -196,6 +221,8 @@ def build_webvtt_and_timeline(
         }
         if slide_page is not None:
             entry["slide_page"] = slide_page
+        if checkpoint is not None:
+            entry["checkpoint"] = checkpoint
         timeline.append(entry)
 
         if narration:

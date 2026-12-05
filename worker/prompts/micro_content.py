@@ -165,9 +165,15 @@ def video_script_generation(
         "   - CẤM TUYỆT ĐỐI tự thêm: (a) số liệu, mốc thời gian, phần trăm, phiên bản; "
         "(b) tên riêng, thư viện, API, lệnh mới không có trong slide; "
         "(c) khẳng định sự thật/kiến thức mới ngoài slide; "
-        "(d) cụm từ tham chiếu ngoài bài như 'trong bài trước', 'ở phần sau', 'video tiếp theo'.\n\n"
+        "(d) cụm từ tham chiếu ngoài bài như 'trong bài trước', 'ở phần sau', 'video tiếp theo'.\n"
+        "6. ĐIỂM DỪNG DỰ ĐOÁN GIỮA VIDEO (`checkpoint` - không tính điểm):\n"
+        "   - Chọn **1 đến 2 cảnh ở giữa bài** (KHÔNG đặt ở cảnh đầu tiên mở bài hoặc cảnh tổng kết cuối bài khi có từ 3 cảnh trở lên) "
+        "để gắn trường `checkpoint` nhằm giúp người học tự dự đoán trước khi xem tiếp.\n"
+        "   - Các cảnh khác đặt `\"checkpoint\": null`.\n"
+        "   - Cấu trúc `checkpoint`: `{\"question\":\"...\",\"options\":[\"...\",\"...\",\"...\"],\"correct_index\":0,\"explanation\":\"...\"}` "
+        "(3–4 phương án ngắn gọn rõ nghĩa, `correct_index` là chỉ số 0-based đúng nhất, `explanation` 1–2 câu giải thích bám sát slide, không thêm kiến thức/số liệu ngoài slide).\n\n"
         "Trả về ĐÚNG JSON:\n"
-        '{"scenes":[{"title":"...","slide_page":1,"bullets":["..."],"narration":"..."}]}'
+        '{"scenes":[{"title":"...","slide_page":1,"bullets":["..."],"narration":"...","checkpoint":null}]}'
     )
     return Prompt(
         name="micro_video_script_generation",
@@ -187,11 +193,18 @@ def video_script_verification(
 ) -> Prompt:
     rendered_scenes: list[str] = []
     for idx, scene in enumerate(scenes):
+        cp_obj = getattr(scene, "checkpoint", None)
+        cp_line = (
+            f"\nCheckpoint: {json.dumps(cp_obj.model_dump(), ensure_ascii=False)}"
+            if cp_obj is not None
+            else ""
+        )
         rendered_scenes.append(
             f"[Cảnh index={idx}] slide_page={scene.slide_page}\n"
             f"Title: {scene.title}\n"
             f"Bullets: {json.dumps(list(scene.bullets), ensure_ascii=False)}\n"
             f"Narration: {scene.narration}"
+            f"{cp_line}"
         )
     scenes_block = "\n\n".join(rendered_scenes)
 
@@ -242,9 +255,10 @@ def video_script_regeneration(
         f"- Giữ `slide_page` trong [{page_from}, {page_to}].\n"
         "- Tối đa 4 gạch đầu dòng trong `bullets`.\n"
         f"- `narration` tiếng Việt tự nhiên từ **{min_words} đến {max_words} từ**, không Markdown, không URL.\n"
-        "- Loại bỏ toàn bộ số liệu/tên riêng/khẳng định ngoài slide và không nhắc 'bài trước'/'bài sau'.\n\n"
+        "- Loại bỏ toàn bộ số liệu/tên riêng/khẳng định ngoài slide và không nhắc 'bài trước'/'bài sau'.\n"
+        "- Nếu cảnh có `checkpoint`, hãy sửa lại cho bám sát slide hoặc đặt `null`.\n\n"
         "Trả về ĐÚNG JSON cho 1 cảnh:\n"
-        '{"title":"...","slide_page":1,"bullets":["..."],"narration":"..."}'
+        '{"title":"...","slide_page":1,"bullets":["..."],"narration":"...","checkpoint":null}'
     )
     return Prompt(
         name="micro_video_script_regeneration",

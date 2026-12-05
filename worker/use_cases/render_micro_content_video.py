@@ -20,7 +20,15 @@ from document_chunk.domain.ports.file_storage import IFileStorage
 from document_chunk.shared.logger import get_logger
 from document_chunk.shared.result import Err, Ok, Result
 
-from worker.services.manim_generator import ManimGenerationRequest, ManimGenerator
+from worker.services.manim_generator import (
+    TEMPLATE_REGISTRY,
+    ManimGenerationRequest,
+    ManimGenerator,
+)
+from worker.services.manim_step_sync import (
+    build_template_step_plan,
+    synthesize_step_synced_audio,
+)
 from worker.services.micro_content_subtitles import (
     SubtitleCue,
     build_webvtt_and_timeline,
@@ -30,8 +38,16 @@ from worker.services.result_publisher import MICRO_CONTENT_VIDEO_RESULT, make_re
 from worker.services.slide_generator import SlideGenerator, render_pdf_slide_page
 from worker.services.tts_client import TtsClient, get_default_tts_client
 from worker.services.video_composer import SceneMedia, VideoComposer
+from worker.services.visual_style import normalize_theme
 
 logger = get_logger(__name__)
+
+
+def _supports_kwarg(fn: Any, kw: str) -> bool:
+    try:
+        return kw in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 DEFAULT_VOICE = "vi-VN-HoaiMyNeural"
 VIDEO_MIME_TYPE = "video/mp4"
@@ -166,6 +182,16 @@ class RenderMicroContentVideoUseCase:
                 use_cue_tts = inspect.iscoroutinefunction(
                     getattr(type(self.tts_client), "synthesize_with_cues", None)
                 )
+                slide_supports_theme = _supports_kwarg(self.slide_generator.generate_slide, "theme")
+                script_theme = normalize_theme(
+                    request.script.get("theme") if isinstance(request.script, dict) else None
+                )
+                tts_cue_supports_rate = (
+                    _supports_kwarg(self.tts_client.synthesize_with_cues, "rate")  # type: ignore[attr-defined]
+                    if use_cue_tts
+                    else False
+                )
+                tts_synth_supports_rate = _supports_kwarg(self.tts_client.synthesize, "rate")
                 local_pdf_path: Path | None = None
                 if (
                     _is_pdf_document(request.source_document_key, request.source_document_mime_type)
@@ -198,6 +224,18 @@ class RenderMicroContentVideoUseCase:
                     narration = scene.get("narration") or title
                     voice = scene.get("voice") or script_voice
                     slide_page = _scene_slide_page(scene)
+                    visual_mode = str(scene.get("visual_mode") or "SLIDE_STATIC").upper()
+                    custom_clip_path = scene.get("video_clip_path") or scene.get("manim_clip_path")
+                    manim_clip_key = scene.get("manim_clip_key")
+                    raw_manim_params = scene.get("manim_params")
+                    effective_template_params: dict[str, Any] | None = (
+                        dict(raw_manim_params) if isinstance(raw_manim_params, dict) else None
+                    )
+                    scene_theme = normalize_theme(
+                        scene.get("theme")
+                        or (effective_template_params.get("theme") if effective_template_params else None)
+                        or script_theme
+                    )
 
                     slide_img_path = os.path.join(temp_dir, f"slide_{idx:02d}.png")
                     audio_path = os.path.join(temp_dir, f"audio_{idx:02d}.mp3")
@@ -221,52 +259,114 @@ class RenderMicroContentVideoUseCase:
                             )
 
                     if not rendered_from_pdf:
-                        self.slide_generator.generate_slide(
-                            title=title,
-                            bullets=bullets,
-                            output_path=slide_img_path,
-                            scene_index=idx + 1,
-                            total_scenes=total_scenes,
-                        )
+                        slide_kwargs: dict[str, Any] = {
+                            "title": title,
+                            "bullets": bullets,
+                            "output_path": slide_img_path,
+                            "scene_index": idx + 1,
+                            "total_scenes": total_scenes,
+                        }
+                        if slide_supports_theme:
+                            slide_kwargs["theme"] = scene_theme
+                        self.slide_generator.generate_slide(**slide_kwargs)
 
-                    tts_text = normalize_for_tts(narration) or narration
-                    if use_cue_tts:
-                        tts_result = await self.tts_client.synthesize_with_cues(  # type: ignore[attr-defined]
-                            text=tts_text,
-                            output_path=audio_path,
+                    template_name = scene.get("manim_template")
+                    template_key = str(template_name or "").strip().lower()
+                    qualifies_template_sync = (
+                        (visual_mode == "MANIM_TEMPLATE" or (visual_mode == "MANIM_AUTO" and template_key in TEMPLATE_REGISTRY))
+                        and self.manim_generator is not None
+                        and not custom_clip_path
+                        and not manim_clip_key
+                        and scene.get("sync_steps") is not False
+                        and (effective_template_params or {}).get("sync_steps", True) is not False
+                    )
+                    step_plan = (
+                        build_template_step_plan(template_key or str(template_name or ""), effective_template_params)
+                        if qualifies_template_sync
+                        else None
+                    )
+
+                    if step_plan:
+                        step_sync = await synthesize_step_synced_audio(
+                            tts_client=self.tts_client,
+                            steps=step_plan,
+                            work_dir=os.path.join(temp_dir, f"step_sync_{idx:02d}"),
+                            output_audio_path=audio_path,
                             voice=voice,
                         )
-                        duration = float(tts_result.duration_seconds)
-                        scene_cues.append(list(tts_result.cues))
-                        if getattr(tts_result, "fallback_used", False):
-                            tts_provider = str(getattr(tts_result, "provider", "fallback") or "fallback").upper()
+                        duration = float(step_sync.total_duration_seconds)
+                        scene_cues.append(list(step_sync.cues))
+                        if effective_template_params is None:
+                            effective_template_params = {}
+                        effective_template_params["step_durations"] = list(step_sync.step_durations_seconds)
+                        effective_template_params.setdefault("theme", scene_theme)
+                        effective_template_params.setdefault("fast_forward", True)
+                        logger.info(
+                            "render_micro_content_video.step_synced",
+                            scene_index=idx,
+                            template=template_key or template_name,
+                            steps=len(step_plan),
+                            total_duration=duration,
+                            max_av_drift_ms=step_sync.max_av_drift_ms,
+                        )
+                        if step_sync.tts_fallback_used:
+                            tts_provider = str(step_sync.tts_fallback_provider or "fallback").upper()
                             tts_reason = (
-                                getattr(tts_result, "fallback_reason", None)
+                                step_sync.tts_fallback_reason
                                 or f"Giọng đọc chính Edge TTS lỗi; đã dùng giọng dự phòng {tts_provider}"
                             )
                             fallbacks.append(
                                 {
                                     "scene_index": idx,
                                     "title": title,
-                                    "requested_visual_mode": str(scene.get("visual_mode") or "SLIDE_STATIC").upper(),
+                                    "requested_visual_mode": visual_mode,
                                     "fallback_mode": f"TTS_{tts_provider}",
                                     "error_category": "TTS_FALLBACK",
                                     "reason": tts_reason,
                                 }
                             )
                     else:
-                        duration = await self.tts_client.synthesize(
-                            text=tts_text,
-                            output_path=audio_path,
-                            voice=voice,
-                        )
-                        scene_cues.append([])
+                        tts_text = normalize_for_tts(narration) or narration
+                        tts_rate = str(scene.get("tts_rate") or "+0%")
+                        if use_cue_tts:
+                            cue_kwargs: dict[str, Any] = {
+                                "text": tts_text,
+                                "output_path": audio_path,
+                                "voice": voice,
+                            }
+                            if tts_cue_supports_rate:
+                                cue_kwargs["rate"] = tts_rate
+                            tts_result = await self.tts_client.synthesize_with_cues(**cue_kwargs)  # type: ignore[attr-defined]
+                            duration = float(tts_result.duration_seconds)
+                            scene_cues.append(list(tts_result.cues))
+                            if getattr(tts_result, "fallback_used", False):
+                                tts_provider = str(getattr(tts_result, "provider", "fallback") or "fallback").upper()
+                                tts_reason = (
+                                    getattr(tts_result, "fallback_reason", None)
+                                    or f"Giọng đọc chính Edge TTS lỗi; đã dùng giọng dự phòng {tts_provider}"
+                                )
+                                fallbacks.append(
+                                    {
+                                        "scene_index": idx,
+                                        "title": title,
+                                        "requested_visual_mode": visual_mode,
+                                        "fallback_mode": f"TTS_{tts_provider}",
+                                        "error_category": "TTS_FALLBACK",
+                                        "reason": tts_reason,
+                                    }
+                                )
+                        else:
+                            synth_kwargs: dict[str, Any] = {
+                                "text": tts_text,
+                                "output_path": audio_path,
+                                "voice": voice,
+                            }
+                            if tts_synth_supports_rate:
+                                synth_kwargs["rate"] = tts_rate
+                            duration = await self.tts_client.synthesize(**synth_kwargs)
+                            scene_cues.append([])
 
                     speech_durations_ms.append(max(400, round(duration * 1000)))
-
-                    visual_mode = str(scene.get("visual_mode") or "SLIDE_STATIC").upper()
-                    custom_clip_path = scene.get("video_clip_path") or scene.get("manim_clip_path")
-                    manim_clip_key = scene.get("manim_clip_key")
 
                     manim_clip_path: str | None = None
                     if (
@@ -304,6 +404,9 @@ class RenderMicroContentVideoUseCase:
                             and self.manim_generator is not None
                         ):
                             local_gen_clip = os.path.join(temp_dir, f"manim_gen_scene_{idx:02d}.mp4")
+                            req_params = dict(effective_template_params) if effective_template_params is not None else {}
+                            req_params.setdefault("theme", scene_theme)
+                            req_params.setdefault("fast_forward", True)
                             gen_req = ManimGenerationRequest(
                                 title=title,
                                 narration=narration,
@@ -311,9 +414,7 @@ class RenderMicroContentVideoUseCase:
                                 target_duration_seconds=duration,
                                 visual_mode=visual_mode,
                                 template_name=scene.get("manim_template"),
-                                template_params=scene.get("manim_params")
-                                if isinstance(scene.get("manim_params"), dict)
-                                else None,
+                                template_params=req_params if (effective_template_params is not None or visual_mode == "MANIM_TEMPLATE") else None,
                                 custom_source_code=scene.get("manim_source_code"),
                                 course_id=request.course_id,
                             )

@@ -29,6 +29,7 @@ from typing import Any, Protocol
 from document_chunk.domain.ports.llm_client import ILLMClient, LLMUsage
 from document_chunk.shared.logger import get_logger
 from document_chunk.shared.result import Err, Ok, Result
+from worker.services.visual_style import get_visual_palette, normalize_theme
 
 logger = get_logger(__name__)
 
@@ -105,24 +106,29 @@ MANIM_SYSTEM_PROMPT = """Bạn là chuyên gia lập trình hoạt họa sư ph�
 Nhiệm vụ: Viết MỘT file Python Manim độc lập minh họa rõ ràng, trực quan nội dung cảnh bài giảng.
 
 QUY TẮC BẮT BUỘC (VI PHẠM SẼ BỊ TỪ CHỐI):
-1. CHỈ import từ: `from manim import *`, `import numpy as np`, `import math`. CẤM import `os`, `sys`, `subprocess`, `pathlib`, v.v.
-2. CẤM TUYỆT ĐỐI dùng `MathTex`, `Tex`, `TexTemplate`, `BulletedList` (môi trường không có LaTeX). Chỉ dùng `Text(...)` cho mọi chữ, số và ký hiệu toán học (dùng Unicode như ≤, ≥, →, ×, O(n log n)).
-3. Bảng màu chuẩn LMS (Dark Theme):
-   - Nền: `self.camera.background_color = "#0f172a"`
-   - Ô mặc định: fill `#1e293b`, stroke `#64748b`
-   - Ô đang xét (active): fill `#78350f`, stroke `#f59e0b`
-   - Ô đã sắp xếp / kết quả (sorted): fill `#064e3b`, stroke `#10b981`
-   - Điểm nhấn phụ (cyan): `#38bdf8`, chữ chính `#f8fafc`, chữ phụ `#94a3b8`
+1. CHỈ import từ: `from manim import *`, `import numpy as np`, `import math`. CẤM import `os`, `sys`, `subprocess`, `pathlib`, `manim.*` nội bộ.
+2. CẤM TUYỆT ĐỐI dùng `MathTex`, `Tex`, `TexTemplate`, `BulletedList` (môi trường không có LaTeX). Chỉ dùng `Text(...)` cho mọi chữ, số và ký hiệu toán học (dùng Unicode như ≤, ≥, →, ×, O(n log n); tránh emoji).
+3. Bảng màu ấm dễ chịu, chữ to rõ cho thiết bị di động (Plass 2014 / Brom 2018):
+   - Nền kem ấm: `self.camera.background_color = "#FAF6EE"`
+   - Ô mặc định: fill `#FFF7ED`, stroke `#C9B49A`, chữ `#1C1917`
+   - Ô đang xét / pivot (active): fill `#FEF3C7`, stroke `#D97706`
+   - Ô đang so sánh (compare): fill `#E0F2FE`, stroke `#0284C7`
+   - Ô đã sắp xếp / kết quả (sorted): fill `#DCFCE7`, stroke `#15803D`
+   - Điểm nhấn banner: `#C2410C`, chữ phụ `#57534E`, bo góc `corner_radius=0.18`
 4. QUY TẮC VGROUP KHÔNG LỆCH TỌA ĐỘ:
    - Mỗi ô mảng là `cell = VGroup(RoundedRectangle(...), Text(...))`.
    - TUYỆT ĐỐI KHÔNG gọi `cell.animate.move_to(...)` và `cell[0].animate.set_fill(...)` trong CÙNG MỘT lệnh `self.play(...)` (Manim sẽ giữ nguyên hộp con ở vị trí cũ gây lệch khỏi chữ).
    - Hãy gọi `cell[0].set_fill(...).set_stroke(...)` TRƯỚC lệnh `self.play(cell.animate.move_to(...))` hoặc tách thành 2 lệnh `self.play` riêng biệt.
-5. Bố cục an toàn 16:9 (khung 1280x720):
-   - Tiêu đề ở cạnh trên (`to_edge(UP, buff=0.35)`), `font_size` từ 28–34, giới hạn độ dài để không tràn biên (hoặc gọi `.scale_to_fit_width(min(obj.width, 12.0))`).
-   - Không để chữ chồng đè lên nhau; dùng `ReplacementTransform` khi đổi dòng trạng thái.
-6. Thời lượng mục tiêu: Tổng `run_time` của các `self.play(...)` và `self.wait(...)` phải xấp xỉ thời lượng audio mục tiêu (sai lệch trong ±20%).
-7. Định nghĩa duy nhất một lớp kế thừa `Scene` tên là `GeneratedScene`.
-8. CHỈ trả về code Python trong duy nhất một khối ```python ... ```, không giải thích dài dòng bên ngoài.
+5. Nhịp độ sư phạm có điểm nhấn & Chú thích vai trò màu:
+   - Không chạy mọi bước đều tăm tắp: dừng lâu và phóng to nhẹ (`MovingCameraScene`) hoặc dùng `Circumscribe`/`Indicate` ở 1–2 bước trọng tâm; các bước lặp quen thuộc chạy gọn hơn.
+   - Trước khi hoán đổi vị trí, tạo chuyển động báo trước nhẹ (`shift(UP * 0.14)` với `rate_func=there_and_back`) và dùng `rate_func=smooth`.
+   - Đặt chú thích màu ngắn gọn (Đang xét / So sánh / Đã xếp) ở cạnh dưới khung hình.
+6. Bố cục an toàn 16:9 (khung 1280x720):
+   - Tiêu đề ở cạnh trên (`to_edge(UP, buff=0.35)`), `font_size` từ 30–36, chữ trong ô `>= 28` (gọi `.scale_to_fit_width(...)` nếu vượt `12.0`).
+   - Không để chữ chồng đè lên nhau; dùng `FadeTransform` khi đổi dòng trạng thái.
+7. Thời lượng mục tiêu: Tổng `run_time` của các `self.play(...)` và `self.wait(...)` phải xấp xỉ thời lượng audio mục tiêu (sai lệch trong ±15%).
+8. Định nghĩa duy nhất một lớp kế thừa `MovingCameraScene` hoặc `Scene` tên là `GeneratedScene`.
+9. CHỈ trả về code Python trong duy nhất một khối ```python ... ```, không giải thích dài dòng bên ngoài.
 """
 
 
@@ -418,193 +424,334 @@ def _sanitize_pace(raw: Any, default: float = 1.0) -> float:
     return round(max(0.5, min(2.0, val)), 2)
 
 
-def render_insertion_sort_template(params: dict[str, Any] | None = None) -> str:
-    """Sinh code Manim tham số hóa ĐẦY ĐỦ cho Straight Insertion Sort (nhịp độ chậm, dễ theo dõi)."""
-    params = params or {}
-    arr = _sanitize_int_array(params.get("array"), default=[23, 78, 45, 8, 32, 56])
-    title_text = str(params.get("title") or "Straight Insertion Sort — Array Trace")[:60]
-    pace = _sanitize_pace(params.get("pace"), default=1.0)
+def _sanitize_focus_steps(raw: Any) -> set[int] | None:
+    if not isinstance(raw, (list, tuple, set)):
+        return None
+    out: set[int] = set()
+    for item in raw:
+        try:
+            idx = int(item)
+            if idx >= 1:
+                out.add(idx)
+        except (TypeError, ValueError):
+            continue
+    return out or None
+
+
+def _sanitize_step_durations(raw: Any) -> list[float] | None:
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    cleaned: list[float] = []
+    for item in raw:
+        try:
+            cleaned.append(round(max(0.6, float(item)), 3))
+        except (TypeError, ValueError):
+            return None
+    return cleaned
+
+
+def pick_insertion_focus_passes(arr: list[int]) -> set[int]:
+    """Chọn tự động 1–2 lượt then chốt (lượt dời đầu tiên & lượt chèn về đầu mảng hoặc dời nhiều nhất)."""
+    sim = list(arr)
+    first_shift: int | None = None
+    to_head: int | None = None
+    max_shifts_pass: tuple[int, int] = (0, 1)
+    for cur in range(1, len(sim)):
+        key = sim[cur]
+        w = cur - 1
+        shifts = 0
+        while w >= 0 and sim[w] > key:
+            sim[w + 1] = sim[w]
+            shifts += 1
+            w -= 1
+        sim[w + 1] = key
+        if shifts > 0 and first_shift is None:
+            first_shift = cur
+        if w + 1 == 0 and shifts >= 1 and to_head is None and cur != first_shift:
+            to_head = cur
+        if shifts > max_shifts_pass[0]:
+            max_shifts_pass = (shifts, cur)
+    focus: set[int] = set()
+    if first_shift is not None:
+        focus.add(first_shift)
+    if to_head is not None:
+        focus.add(to_head)
+    elif max_shifts_pass[0] > 0:
+        focus.add(max_shifts_pass[1])
+    if not focus and len(arr) > 1:
+        focus.add(1)
+    return focus
+
+
+def _template_preamble(
+    *,
+    arr: list[int],
+    pace: float,
+    params: dict[str, Any],
+    default_focus: set[int],
+) -> str:
+    pal = get_visual_palette(normalize_theme(params.get("theme")))
+    explicit_focus = _sanitize_focus_steps(params.get("focus_steps"))
+    focus_list = sorted(explicit_focus if explicit_focus is not None else default_focus)
+    fast_forward = bool(params.get("fast_forward", True))
+    step_durs = _sanitize_step_durations(params.get("step_durations"))
 
     return f'''from manim import *
 import numpy as np
 
 
-class GeneratedScene(Scene):
+class GeneratedScene(MovingCameraScene):
     def construct(self):
-        self.camera.background_color = "#0f172a"
-        BG_DEFAULT = "#1e293b"
-        STROKE_DEFAULT = "#64748b"
-        BG_SORTED = "#064e3b"
-        STROKE_SORTED = "#10b981"
-        BG_ACTIVE = "#78350f"
-        STROKE_ACTIVE = "#f59e0b"
-        BG_COMPARE = "#1e3a5f"
-        STROKE_COMPARE = "#38bdf8"
-        TEXT_WHITE = "#f8fafc"
-        TEXT_MUTED = "#94a3b8"
+        self.camera.background_color = {pal.bg_canvas!r}
+        BG_DEFAULT = {pal.bg_default!r}
+        STROKE_DEFAULT = {pal.stroke_default!r}
+        BG_ACTIVE = {pal.bg_active!r}
+        STROKE_ACTIVE = {pal.stroke_active!r}
+        BG_COMPARE = {pal.bg_compare!r}
+        STROKE_COMPARE = {pal.stroke_compare!r}
+        BG_LEFT = {pal.bg_compare!r}
+        STROKE_LEFT = {pal.stroke_compare!r}
+        BG_RIGHT = {pal.bg_right!r}
+        STROKE_RIGHT = {pal.stroke_right!r}
+        BG_SORTED = {pal.bg_sorted!r}
+        STROKE_SORTED = {pal.stroke_sorted!r}
+        TEXT_PRIMARY = {pal.text_primary!r}
+        TEXT_WHITE = TEXT_PRIMARY
+        TEXT_MUTED = {pal.text_muted!r}
+        ACCENT_BANNER = {pal.accent_banner!r}
+        PILL_BG = {pal.pill_bg!r}
+        CORNER_R = {pal.corner_radius!r}
 
         P = {pace!r}
         values = {arr!r}
         n = len(values)
-        box_w = min(1.2, 9.0 / max(n, 1))
+        FOCUS_SET = set({focus_list!r})
+        FAST_FORWARD = {fast_forward!r}
+        step_durs = {step_durs!r}
+
+        orig_cam_w = float(self.camera.frame.width)
+        orig_cam_c = np.array(self.camera.frame.get_center(), dtype=float)
+        step_elapsed = 0.0
+
+        def play_t(*anims, run_time=0.8, **kwargs):
+            nonlocal step_elapsed
+            rt = max(0.08, float(run_time))
+            self.play(*anims, run_time=rt, **kwargs)
+            step_elapsed += rt
+
+        def wait_t(dur):
+            nonlocal step_elapsed
+            w = max(0.0, float(dur))
+            if w >= 0.04:
+                self.wait(w)
+                step_elapsed += w
+
+        def step_scale(k, est_dur, base_scale):
+            if step_durs and k < len(step_durs) and est_dur > 0.05:
+                return min(base_scale, max(0.20, (float(step_durs[k]) * 0.86) / est_dur))
+            return base_scale
+
+        def finish_step(k, default_wait=0.35):
+            nonlocal step_elapsed
+            if step_durs and k < len(step_durs):
+                rem = float(step_durs[k]) - step_elapsed
+                if rem >= 0.04:
+                    self.wait(rem)
+            elif default_wait >= 0.04:
+                self.wait(default_wait)
+            step_elapsed = 0.0
+
+        def make_legend(mid_label="So sánh"):
+            items = [
+                (BG_ACTIVE, STROKE_ACTIVE, "Đang xét"),
+                (BG_COMPARE, STROKE_COMPARE, mid_label),
+                (BG_SORTED, STROKE_SORTED, "Đã xếp"),
+            ]
+            grp = VGroup()
+            for fc, sc, lb in items:
+                sw = RoundedRectangle(width=0.28, height=0.28, corner_radius=0.06, fill_color=fc, fill_opacity=1.0, stroke_color=sc, stroke_width=2.2)
+                tx = Text(lb, font_size=18, weight=BOLD, color=TEXT_MUTED)
+                grp.add(VGroup(sw, tx).arrange(RIGHT, buff=0.1))
+            grp.arrange(RIGHT, buff=0.45)
+            return grp.to_edge(DOWN, buff=0.22)
+
+        def zoom_focus(pos, factor=0.85, rt=0.42):
+            target = np.array([pos[0] * 0.55, pos[1] * 0.35, 0.0])
+            play_t(self.camera.frame.animate.set(width=orig_cam_w * factor).move_to(target), run_time=rt, rate_func=smooth)
+
+        def zoom_reset(rt=0.38):
+            play_t(self.camera.frame.animate.set(width=orig_cam_w).move_to(orig_cam_c), run_time=rt, rate_func=smooth)
+'''
+
+
+def render_insertion_sort_template(params: dict[str, Any] | None = None) -> str:
+    """Sinh code Manim tham số hóa ĐẦY ĐỦ cho Straight Insertion Sort (bảng màu ấm, nhịp có điểm nhấn, đồng bộ bước)."""
+    params = params or {}
+    arr = _sanitize_int_array(params.get("array"), default=[23, 78, 45, 8, 32, 56])
+    title_text = str(params.get("title") or "Straight Insertion Sort — Array Trace")[:60]
+    pace = _sanitize_pace(params.get("pace"), default=1.0)
+    default_focus = pick_insertion_focus_passes(arr)
+    prelude = _template_preamble(arr=arr, pace=pace, params=params, default_focus=default_focus)
+
+    return prelude + f'''
+        box_w = min(1.25, 9.0 / max(n, 1))
         box_h = box_w
         gap = 0.28
         step_x = box_w + gap
         start_x = -((n - 1) * step_x) / 2.0
-        base_y = -0.45
+        base_y = -0.35
         temp_y = base_y + box_h + 0.72
 
         def slot_pos(idx: int) -> np.ndarray:
             return np.array([start_x + idx * step_x, base_y, 0.0])
 
-        title = Text({title_text!r}, font_size=32, weight=BOLD, color=TEXT_WHITE)
-        title.to_edge(UP, buff=0.38)
+        title = Text({title_text!r}, font_size=34, weight=BOLD, color=TEXT_PRIMARY).to_edge(UP, buff=0.32)
         if title.width > 12.0:
             title.scale_to_fit_width(12.0)
 
-        def make_banner(txt: str, col: str = "#38bdf8"):
-            b = Text(txt, font_size=23, color=col)
-            b.next_to(title, DOWN, buff=0.28)
+        def make_banner(txt: str, col: str = ACCENT_BANNER):
+            b = Text(txt, font_size=24, weight=BOLD, color=col).next_to(title, DOWN, buff=0.22)
             if b.width > 12.0:
                 b.scale_to_fit_width(12.0)
             return b
 
-        banner = make_banner(f"Initial array: {{values}}  (index 0 starts as sorted)")
+        banner = make_banner(f"Mảng đầu vào: {{values}}  (phần tử [0] đã ở vùng sắp xếp)")
+        legend = make_legend("Đang so sánh")
 
         cells = []
         idx_labels = VGroup()
+        num_fz = 34 if n <= 6 else 28
         for i, v in enumerate(values):
             rect = RoundedRectangle(
-                width=box_w, height=box_h, corner_radius=0.14,
+                width=box_w, height=box_h, corner_radius=CORNER_R,
                 fill_color=BG_DEFAULT, fill_opacity=1.0,
-                stroke_color=STROKE_DEFAULT, stroke_width=2.5,
+                stroke_color=STROKE_DEFAULT, stroke_width=2.8,
             )
-            num = Text(str(v), font_size=30, weight=BOLD, color=TEXT_WHITE)
+            num = Text(str(v), font_size=num_fz, weight=BOLD, color=TEXT_PRIMARY)
             cell = VGroup(rect, num).move_to(slot_pos(i))
             cells.append(cell)
-            lbl = Text(str(i), font_size=18, color=TEXT_MUTED)
-            lbl.next_to(slot_pos(i), DOWN, buff=box_h / 2 + 0.22)
+            lbl = Text(str(i), font_size=20, color=TEXT_MUTED).next_to(slot_pos(i), DOWN, buff=box_h / 2 + 0.18)
             idx_labels.add(lbl)
 
-        self.play(FadeIn(title), FadeIn(banner), FadeIn(VGroup(*cells)), FadeIn(idx_labels), run_time=1.2 * P)
-        cells[0][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
-        self.wait(1.0 * P)
+        s0 = step_scale(0, 1.4 * P, P)
+        play_t(FadeIn(title), FadeIn(banner), FadeIn(VGroup(*cells)), FadeIn(idx_labels), FadeIn(legend), run_time=1.0 * s0, rate_func=smooth)
+        cells[0][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
+        finish_step(0, 0.6 * P)
 
         arr_state = list(values)
+        max_focus = max(FOCUS_SET) if FOCUS_SET else 1
         for current in range(1, n):
+            is_focus = current in FOCUS_SET
+            is_ff = FAST_FORWARD and (not is_focus) and (current > max_focus)
+            base_s = 1.15 * P if is_focus else (0.42 * P if is_ff else 0.85 * P)
+
+            sim_w = current - 1
+            sim_shifts = 0
+            while sim_w >= 0 and arr_state[sim_w] > arr_state[current]:
+                sim_shifts += 1
+                sim_w -= 1
+            est_dur = (2.8 + 1.2 * sim_shifts + (1.2 if is_focus else 0.0)) * base_s
+            sc = step_scale(current, est_dur, base_s)
+
             key_val = arr_state[current]
             key_cell = cells[current]
-            b_pick = make_banner(f"Pass {{current}}: Pick temp = {{key_val}} from index [{{current}}]", STROKE_ACTIVE)
+            prefix = "[Trọng tâm] " if is_focus else ("[Tua nhanh] " if is_ff else "")
+            b_pick = make_banner(f"{{prefix}}Lượt {{current}}: nhấc temp = {{key_val}} tại vị trí [{{current}}]", STROKE_ACTIVE)
 
             key_cell[0].set_fill(BG_ACTIVE).set_stroke(STROKE_ACTIVE, width=4.0)
-            temp_tag = Text("temp", font_size=18, weight=BOLD, color=STROKE_ACTIVE)
-            temp_tag.next_to(np.array([slot_pos(current)[0], temp_y, 0.0]), UP, buff=box_h / 2 + 0.1)
-            self.play(
+            temp_tag = Text("temp", font_size=20, weight=BOLD, color=STROKE_ACTIVE)
+            temp_tag.next_to(np.array([slot_pos(current)[0], temp_y, 0.0]), UP, buff=box_h / 2 + 0.08)
+
+            if is_focus and not step_durs:
+                zoom_focus(slot_pos(current), factor=0.88, rt=0.38 * sc)
+
+            # Báo trước nhẹ trước khi nhấc phần tử lên
+            play_t(key_cell.animate.shift(UP * 0.14), run_time=0.24 * sc, rate_func=there_and_back)
+            play_t(
                 FadeTransform(banner, b_pick),
                 key_cell.animate.move_to(np.array([slot_pos(current)[0], temp_y, 0.0])),
                 FadeIn(temp_tag),
-                run_time=0.9 * P,
+                run_time=0.72 * sc,
+                rate_func=smooth,
             )
             banner = b_pick
-            self.wait(0.65 * P)
+            if is_focus:
+                play_t(Circumscribe(key_cell, color=STROKE_ACTIVE, buff=0.06), run_time=0.45 * sc)
+            wait_t((0.45 if is_focus else 0.22) * sc)
 
-            # So sánh & dời từng phần tử lớn hơn sang phải (từng bước để dễ quan sát)
             walker = current - 1
             while walker >= 0 and arr_state[walker] > key_val:
                 w_val = arr_state[walker]
                 w_cell = cells[walker]
-                w_cell[0].set_fill(BG_COMPARE).set_stroke(STROKE_COMPARE, width=3.5)
-                b_shift = make_banner(
-                    f"Compare {{w_val}} > temp ({{key_val}})  ->  shift {{w_val}} right to [{{walker + 1}}]",
-                    STROKE_COMPARE,
-                )
-                self.play(FadeTransform(banner, b_shift), run_time=0.45 * P)
-                banner = b_shift
-                self.wait(0.35 * P)
+                w_cell[0].set_fill(BG_COMPARE).set_stroke(STROKE_COMPARE, width=3.8)
+                if not is_ff:
+                    b_shift = make_banner(
+                        f"{{prefix}}So sánh {{w_val}} > temp ({{key_val}}) → dời {{w_val}} sang phải [{{walker + 1}}]",
+                        STROKE_COMPARE,
+                    )
+                    play_t(FadeTransform(banner, b_shift), run_time=0.35 * sc)
+                    banner = b_shift
+                    wait_t(0.22 * sc)
 
                 arr_state[walker + 1] = w_val
                 cells[walker + 1] = w_cell
-                w_cell[0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
-                self.play(
+                w_cell[0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
+                play_t(
                     w_cell.animate.move_to(slot_pos(walker + 1)),
                     key_cell.animate.move_to(np.array([slot_pos(walker)[0], temp_y, 0.0])),
-                    temp_tag.animate.next_to(np.array([slot_pos(walker)[0], temp_y, 0.0]), UP, buff=box_h / 2 + 0.1),
-                    run_time=0.72 * P,
+                    temp_tag.animate.next_to(np.array([slot_pos(walker)[0], temp_y, 0.0]), UP, buff=box_h / 2 + 0.08),
+                    run_time=(0.68 if is_focus else 0.48) * sc,
+                    rate_func=smooth,
                 )
-                self.wait(0.25 * P)
                 walker -= 1
 
             target_idx = walker + 1
             arr_state[target_idx] = key_val
             cells[target_idx] = key_cell
 
-            b_ins = make_banner(f"Insert temp = {{key_val}} at index [{{target_idx}}]  ->  {{arr_state}}", STROKE_SORTED)
-            key_cell[0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
-            self.play(
+            b_ins = make_banner(f"{{prefix}}Chèn temp = {{key_val}} vào vị trí [{{target_idx}}] → {{arr_state}}", STROKE_SORTED)
+            key_cell[0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
+            play_t(
                 FadeTransform(banner, b_ins),
                 key_cell.animate.move_to(slot_pos(target_idx)),
                 FadeOut(temp_tag),
-                run_time=0.85 * P,
+                run_time=0.72 * sc,
+                rate_func=smooth,
             )
             banner = b_ins
-            self.wait(0.75 * P)
+            if is_focus and not step_durs:
+                zoom_reset(rt=0.35 * sc)
+            finish_step(current, (0.65 if is_focus else 0.30) * P)
 
-        b_done = make_banner(f"Sorted Complete! Straight Insertion Sort: {{arr_state}}", STROKE_SORTED)
-        self.play(FadeTransform(banner, b_done), run_time=0.65 * P)
-        self.play(*[Indicate(c, color=STROKE_SORTED, scale_factor=1.06) for c in cells], run_time=0.75 * P)
-        self.wait(1.8 * P)
+        s_end = step_scale(n, 1.8 * P, P)
+        b_done = make_banner(f"Hoàn tất Straight Insertion Sort: {{arr_state}}", STROKE_SORTED)
+        play_t(FadeTransform(banner, b_done), run_time=0.55 * s_end)
+        play_t(*[Indicate(c, color=STROKE_SORTED, scale_factor=1.06) for c in cells], run_time=0.7 * s_end)
+        finish_step(n, 1.4 * P)
 '''
 
 
 def render_merge_sort_template(params: dict[str, Any] | None = None) -> str:
-    """
-    Sinh code Manim tham số hóa ĐẦY ĐỦ TOÀN BỘ THUẬT TOÁN Merge Sort (Divide & Conquer)
-    cho mảng đầu vào bất kỳ (3..8 phần tử), nhịp độ sư phạm chậm rãi rõ ràng:
-      - Giai đoạn 1 (Divide): Chia đệ quy đầy đủ từng tầng đến các mảng con 1 phần tử (Base Case).
-      - Giai đoạn 2 (Bottom-Up Conquer): Trộn thực sự từng cặp mảng con từ dưới lên trên (so sánh & sắp xếp).
-      - Giai đoạn 3 (Final Two-Pointer Merge): Minh họa chi tiết 2 con trỏ i, j so sánh từng cặp phần tử
-        của nửa trái & nửa phải, di chuyển phần tử nhỏ hơn vào mảng kết quả cho tới khi hoàn tất 100%.
-    """
+    """Sinh code Manim tham số hóa ĐẦY ĐỦ cho Merge Sort (Divide & Conquer, bảng màu ấm, đồng bộ 2 con trỏ)."""
     params = params or {}
     arr = _sanitize_int_array(params.get("array"), default=[38, 27, 43, 3, 9, 82])
     title_text = str(params.get("title") or "Merge Sort — Full Divide & Conquer Trace")[:60]
     pace = _sanitize_pace(params.get("pace"), default=1.0)
+    prelude = _template_preamble(arr=arr, pace=pace, params=params, default_focus={1, 2})
 
-    return f'''from manim import *
-import numpy as np
-
-
-class GeneratedScene(Scene):
-    def construct(self):
-        self.camera.background_color = "#0f172a"
-        BG_DEFAULT = "#1e293b"
-        STROKE_DEFAULT = "#64748b"
-        BG_LEFT = "#1e3a5f"
-        STROKE_LEFT = "#38bdf8"
-        BG_RIGHT = "#4c1d95"
-        STROKE_RIGHT = "#a78bfa"
-        BG_ACTIVE = "#78350f"
-        STROKE_ACTIVE = "#f59e0b"
-        BG_SORTED = "#064e3b"
-        STROKE_SORTED = "#10b981"
-        TEXT_WHITE = "#f8fafc"
-        TEXT_MUTED = "#94a3b8"
-
-        P = {pace!r}
-        values = {arr!r}
-        n = len(values)
-        box_w = 0.78 if n <= 6 else 0.68
-        box_h = 0.64 if n <= 6 else 0.58
+    return prelude + f'''
+        box_w = 0.80 if n <= 6 else 0.70
+        box_h = 0.66 if n <= 6 else 0.60
         inner_gap = 0.06
-        font_sz = 23 if n <= 6 else 20
+        font_sz = 24 if n <= 6 else 21
 
         def make_cell(val, fill_c=BG_DEFAULT, stroke_c=STROKE_DEFAULT, w=box_w, h=box_h, fz=font_sz):
             rect = RoundedRectangle(
-                width=w, height=h, corner_radius=0.11,
+                width=w, height=h, corner_radius=CORNER_R * 0.75,
                 fill_color=fill_c, fill_opacity=1.0,
-                stroke_color=stroke_c, stroke_width=2.4,
+                stroke_color=stroke_c, stroke_width=2.6,
             )
-            txt = Text(str(val), font_size=fz, weight=BOLD, color=TEXT_WHITE)
+            txt = Text(str(val), font_size=fz, weight=BOLD, color=TEXT_PRIMARY)
             return VGroup(rect, txt)
 
         def make_row(vals, center_x, y_pos, fill_c=BG_DEFAULT, stroke_c=STROKE_DEFAULT, w=box_w, h=box_h, gap=inner_gap, fz=font_sz):
@@ -617,25 +764,27 @@ class GeneratedScene(Scene):
                 grp.add(cell)
             return grp
 
-        def make_banner(text_str, color="#38bdf8"):
-            b = Text(text_str, font_size=22, color=color)
-            b.next_to(title, DOWN, buff=0.22)
+        title = Text({title_text!r}, font_size=32, weight=BOLD, color=TEXT_PRIMARY).to_edge(UP, buff=0.28)
+        if title.width > 12.2:
+            title.scale_to_fit_width(12.2)
+
+        def make_banner(text_str, color=ACCENT_BANNER):
+            b = Text(text_str, font_size=23, weight=BOLD, color=color).next_to(title, DOWN, buff=0.18)
             if b.width > 12.2:
                 b.scale_to_fit_width(12.2)
             return b
 
-        def make_pill(text_str, stroke_c=STROKE_DEFAULT, text_c=TEXT_WHITE):
+        def make_pill(text_str, stroke_c=STROKE_DEFAULT, text_c=TEXT_PRIMARY):
             t = Text(text_str, font_size=20, weight=BOLD, color=text_c)
             if t.width > 11.4:
                 t.scale_to_fit_width(11.4)
             bg = RoundedRectangle(
-                width=t.width + 0.6, height=0.52, corner_radius=0.12,
-                fill_color="#1e293b", fill_opacity=0.95,
-                stroke_color=stroke_c, stroke_width=2.0,
+                width=t.width + 0.55, height=0.48, corner_radius=0.14,
+                fill_color=PILL_BG, fill_opacity=0.95,
+                stroke_color=stroke_c, stroke_width=2.2,
             )
-            return VGroup(bg, t).to_edge(DOWN, buff=0.28)
+            return VGroup(bg, t).to_edge(DOWN, buff=0.58)
 
-        # Xây dựng cây đệ quy Merge Sort thực tế cho mảng bất kỳ (3..8 phần tử)
         def build_tree(sub_vals, depth=0, side="root"):
             node = {{
                 "vals": list(sub_vals),
@@ -659,15 +808,13 @@ class GeneratedScene(Scene):
             return max(get_max_depth(node["left"]), get_max_depth(node["right"]))
 
         max_d = get_max_depth(root)
-        # Tọa độ Y theo từng tầng (phủ gọn vùng y in [1.55, -1.85])
-        y_top = 1.55
-        y_bot = -1.85 if max_d >= 3 else -1.45
+        y_top = 1.48
+        y_bot = -1.35 if max_d >= 3 else -1.05
         level_y = [
             y_top - (y_top - y_bot) * (d / max(max_d, 1))
             for d in range(max_d + 1)
         ]
 
-        # Gán tọa độ X không bao giờ chồng lấn bằng không gian lá đều nhau
         leaves = []
 
         def collect_leaves(node):
@@ -693,7 +840,6 @@ class GeneratedScene(Scene):
 
         assign_internal_x(root)
 
-        # Thu thập các nút theo từng tầng
         nodes_by_depth = {{d: [] for d in range(max_d + 1)}}
 
         def collect_by_depth(node):
@@ -705,7 +851,6 @@ class GeneratedScene(Scene):
 
         collect_by_depth(root)
 
-        # Kiểm tra chống đè ngang giữa các nút anh em cùng tầng
         for d in range(1, max_d + 1):
             row_nodes = nodes_by_depth[d]
             for k in range(1, len(row_nodes)):
@@ -719,22 +864,17 @@ class GeneratedScene(Scene):
                     prev_n["x"] -= shift
                     curr_n["x"] += shift
 
-        # Tiêu đề & Banner
-        title = Text({title_text!r}, font_size=30, weight=BOLD, color=TEXT_WHITE)
-        title.to_edge(UP, buff=0.32)
-        if title.width > 12.2:
-            title.scale_to_fit_width(12.2)
-
-        banner = make_banner(f"Step 1 (Divide): Input array (n = {{n}}) -> split recursively to size 1", STROKE_LEFT)
-        pill = make_pill(f"Input: {{values}}")
+        banner = make_banner(f"Bước 1 (Chia để trị): Mảng {{values}} (n = {{n}})", STROKE_LEFT)
+        pill = make_pill(f"Đầu vào: {{values}}")
+        legend = make_legend("Nửa trái")
 
         root["mob"] = make_row(root["vals"], root["x"], level_y[0])
-        self.play(FadeIn(title), FadeIn(banner), FadeIn(root["mob"]), FadeIn(pill), run_time=1.3 * P)
-        self.wait(1.0 * P)
+        s0 = step_scale(0, 1.4 * P, P)
+        play_t(FadeIn(title), FadeIn(banner), FadeIn(root["mob"]), FadeIn(pill), FadeIn(legend), run_time=1.1 * s0)
+        finish_step(0, 0.65 * P)
 
-        # =====================================================================
-        # GIAI ĐOẠN 1: CHIA ĐỆ QUY ĐẦY ĐỦ TỪNG TẦNG TỚI BASE CASE (LEN == 1)
-        # =====================================================================
+        # Bước 1: Chia đệ quy các tầng tới Base Case (len == 1)
+        s1 = step_scale(1, (1.25 * max_d + 1.2) * P, P)
         tree_arrows = VGroup()
         for d in range(1, max_d + 1):
             anims = []
@@ -749,32 +889,30 @@ class GeneratedScene(Scene):
                     arr_edge = Arrow(
                         parent["mob"].get_bottom(),
                         child["mob"].get_top(),
-                        color=sc, stroke_width=2.2, max_tip_length_to_length_ratio=0.18, buff=0.08,
+                        color=sc, stroke_width=2.4, max_tip_length_to_length_ratio=0.18, buff=0.08,
                     )
                     tree_arrows.add(arr_edge)
-                    anims.extend([GrowArrow(arr_edge), FadeIn(child["mob"], shift=DOWN * 0.15)])
+                    anims.extend([GrowArrow(arr_edge), FadeIn(child["mob"], shift=DOWN * 0.14)])
                     level_groups_str.append(str(child["vals"]))
 
-            b_div = make_banner(f"Divide Level {{d}}: " + "  |  ".join(level_groups_str), STROKE_ACTIVE)
-            self.play(FadeTransform(banner, b_div), *anims, run_time=1.45 * P)
+            b_div = make_banner(f"Chia tầng {{d}}: " + "  |  ".join(level_groups_str), STROKE_ACTIVE)
+            play_t(FadeTransform(banner, b_div), *anims, run_time=1.0 * s1)
             banner = b_div
-            self.wait(0.95 * P)
+            wait_t(0.35 * s1)
 
-        # Đánh dấu toàn bộ các lá đơn (Base Case = đã sắp xếp)
-        b_base = make_banner("Base Case reached: Every single-element subarray is trivially sorted!", STROKE_SORTED)
+        b_base = make_banner("Đạt trường hợp cơ sở: mỗi mảng 1 phần tử mặc nhiên đã sắp xếp!", STROKE_SORTED)
         for lf in leaves:
-            lf["mob"][0][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=2.8)
-        self.play(
+            lf["mob"][0][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
+        play_t(
             FadeTransform(banner, b_base),
             *[Indicate(lf["mob"], color=STROKE_SORTED, scale_factor=1.08) for lf in leaves],
-            run_time=1.15 * P,
+            run_time=0.85 * s1,
         )
         banner = b_base
-        self.wait(1.0 * P)
+        finish_step(1, 0.7 * P)
 
-        # =====================================================================
-        # GIAI ĐOẠN 2: TRỘN TỪNG TẦNG TỪ DƯỚI LÊN (BOTTOM-UP MERGE tới Tầng 1)
-        # =====================================================================
+        # Bước 2: Bottom-Up Merge tới tầng 1
+        s2 = step_scale(2, (1.5 * max(1, max_d - 1)) * P, P)
         for d in range(max_d - 1, 0, -1):
             merge_targets = [nd for nd in nodes_by_depth[d] if nd["left"] and nd["right"]]
             if not merge_targets:
@@ -789,17 +927,16 @@ class GeneratedScene(Scene):
                     c[0].set_stroke(STROKE_SORTED, width=3.0)
                 anims.append(ReplacementTransform(nd["mob"], sorted_mob))
                 nd["mob"] = sorted_mob
-                parts_desc.append(f"{{nd['left']['sorted_vals']}}+{{nd['right']['sorted_vals']}}->{{nd['sorted_vals']}}")
+                parts_desc.append(f"{{nd['left']['sorted_vals']}}+{{nd['right']['sorted_vals']}}→{{nd['sorted_vals']}}")
 
-            b_up = make_banner("Bottom-Up Merge (Level " + str(d) + "): " + "  |  ".join(parts_desc), STROKE_SORTED)
-            p_up = make_pill("Merged subarrays: " + "  |  ".join(str(nd["sorted_vals"]) for nd in merge_targets), stroke_c=STROKE_SORTED)
-            self.play(FadeTransform(banner, b_up), FadeTransform(pill, p_up), *anims, run_time=1.55 * P)
+            b_up = make_banner(f"Trộn từ dưới lên (Tầng {{d}}): " + "  |  ".join(parts_desc), STROKE_SORTED)
+            p_up = make_pill("Đã trộn: " + "  |  ".join(str(nd["sorted_vals"]) for nd in merge_targets), stroke_c=STROKE_SORTED)
+            play_t(FadeTransform(banner, b_up), FadeTransform(pill, p_up), *anims, run_time=1.15 * s2)
             banner, pill = b_up, p_up
-            self.wait(1.15 * P)
+            wait_t(0.45 * s2)
+        finish_step(2, 0.65 * P)
 
-        # =====================================================================
-        # GIAI ĐOẠN 3: TRỘN CUỐI CÙNG BẰNG 2 CON TRỎ i, j (STEP-BY-STEP MERGE)
-        # =====================================================================
+        # Bước 3: Chuyển sang sân khấu 2 con trỏ i, j
         left_half = root["left"]
         right_half = root["right"]
         left_vals = left_half["sorted_vals"]
@@ -810,19 +947,19 @@ class GeneratedScene(Scene):
             for nd in nodes_by_depth[d]:
                 fade_out_mobs.append(nd["mob"])
 
-        stage_w = min(1.05, 8.8 / max(n, 1))
-        stage_h = 0.86
+        stage_w = min(1.08, 8.8 / max(n, 1))
+        stage_h = 0.88
         stage_gap = 0.16
-        stage_fz = 28 if n <= 6 else 24
+        stage_fz = 30 if n <= 6 else 24
 
-        left_stage = make_row(left_vals, -3.15, 0.85, fill_c=BG_LEFT, stroke_c=STROKE_LEFT, w=stage_w, h=stage_h, gap=stage_gap, fz=stage_fz)
-        right_stage = make_row(right_vals, 3.15, 0.85, fill_c=BG_RIGHT, stroke_c=STROKE_RIGHT, w=stage_w, h=stage_h, gap=stage_gap, fz=stage_fz)
-        left_tag = Text("Sorted Left Half", font_size=19, weight=BOLD, color=STROKE_LEFT).next_to(left_stage, UP, buff=0.55)
-        right_tag = Text("Sorted Right Half", font_size=19, weight=BOLD, color=STROKE_RIGHT).next_to(right_stage, UP, buff=0.55)
+        left_stage = make_row(left_vals, -3.15, 0.78, fill_c=BG_LEFT, stroke_c=STROKE_LEFT, w=stage_w, h=stage_h, gap=stage_gap, fz=stage_fz)
+        right_stage = make_row(right_vals, 3.15, 0.78, fill_c=BG_RIGHT, stroke_c=STROKE_RIGHT, w=stage_w, h=stage_h, gap=stage_gap, fz=stage_fz)
+        left_tag = Text("Nửa trái đã xếp", font_size=20, weight=BOLD, color=STROKE_LEFT).next_to(left_stage, UP, buff=0.52)
+        right_tag = Text("Nửa phải đã xếp", font_size=20, weight=BOLD, color=STROKE_RIGHT).next_to(right_stage, UP, buff=0.52)
 
         res_step = stage_w + stage_gap
         res_sx = -((n - 1) * res_step) / 2.0
-        res_y = -1.25
+        res_y = -0.95
 
         def res_slot_pos(idx):
             return np.array([res_sx + idx * res_step, res_y, 0.0])
@@ -830,492 +967,521 @@ class GeneratedScene(Scene):
         empty_slots = VGroup()
         for k in range(n):
             slot = DashedVMobject(
-                RoundedRectangle(width=stage_w, height=stage_h, corner_radius=0.12, stroke_color=TEXT_MUTED, stroke_width=2.0),
+                RoundedRectangle(width=stage_w, height=stage_h, corner_radius=CORNER_R * 0.75, stroke_color=TEXT_MUTED, stroke_width=2.0),
                 num_dashes=16,
             ).move_to(res_slot_pos(k))
             empty_slots.add(slot)
 
-        b_final_intro = make_banner("Final Merge: Two pointers (i, j) compare front elements & pick smaller", STROKE_SORTED)
-        p_final_intro = make_pill(f"Left = {{left_vals}}   vs   Right = {{right_vals}}", stroke_c=STROKE_LEFT)
+        s3 = step_scale(3, 1.8 * P, P)
+        b_final_intro = make_banner("[Trọng tâm] Trộn 2 con trỏ (i, j): so sánh đầu hai nửa và chọn số nhỏ hơn", STROKE_SORTED)
+        p_final_intro = make_pill(f"Trái = {{left_vals}}   vs   Phải = {{right_vals}}", stroke_c=STROKE_LEFT)
 
-        self.play(
+        play_t(
             *[FadeOut(m) for m in fade_out_mobs],
             ReplacementTransform(left_half["mob"], left_stage),
             ReplacementTransform(right_half["mob"], right_stage),
             FadeIn(left_tag), FadeIn(right_tag), FadeIn(empty_slots),
             FadeTransform(banner, b_final_intro),
             FadeTransform(pill, p_final_intro),
-            run_time=1.45 * P,
+            run_time=1.15 * s3,
         )
         banner, pill = b_final_intro, p_final_intro
-        self.wait(0.8 * P)
 
-        ptr_i = Text("i", font_size=24, weight=BOLD, color=STROKE_ACTIVE).next_to(left_stage[0], UP, buff=0.12)
-        ptr_j = Text("j", font_size=24, weight=BOLD, color="#38bdf8").next_to(right_stage[0], UP, buff=0.12)
-        self.play(FadeIn(ptr_i), FadeIn(ptr_j), run_time=0.55 * P)
-        self.wait(0.5 * P)
+        ptr_i = Text("i", font_size=24, weight=BOLD, color=STROKE_ACTIVE).next_to(left_stage[0], UP, buff=0.10)
+        ptr_j = Text("j", font_size=24, weight=BOLD, color=STROKE_COMPARE).next_to(right_stage[0], UP, buff=0.10)
+        play_t(FadeIn(ptr_i), FadeIn(ptr_j), run_time=0.45 * s3)
+        finish_step(3, 0.5 * P)
 
+        # Bước 4..4+n-1: Từng phần tử được chọn vào mảng kết quả
         i_idx, j_idx, k_idx = 0, 0, 0
         merged_cells = []
         merged_nums = []
 
         while i_idx < len(left_vals) and j_idx < len(right_vals):
+            step_num = 4 + k_idx
+            is_focus = k_idx in (0, 1)
+            is_ff = FAST_FORWARD and (not is_focus)
+            base_s = 1.1 * P if is_focus else (0.48 * P if is_ff else 0.85 * P)
+            sk = step_scale(step_num, 2.0 * base_s, base_s)
+
             lv, rv = left_vals[i_idx], right_vals[j_idx]
             lc, rc = left_stage[i_idx], right_stage[j_idx]
 
             lc[0].set_stroke(STROKE_ACTIVE, width=4.0)
             rc[0].set_stroke(STROKE_ACTIVE, width=4.0)
 
+            tag_txt = "[Trọng tâm] " if is_focus else ("[Tua nhanh] " if is_ff else "")
             if lv <= rv:
-                b_cmp = make_banner(f"Compare L[{{i_idx}}] = {{lv}}  <=  R[{{j_idx}}] = {{rv}}   ->   pick {{lv}}", STROKE_ACTIVE)
-                self.play(FadeTransform(banner, b_cmp), run_time=0.55 * P)
+                b_cmp = make_banner(f"{{tag_txt}}L[{{i_idx}}] = {{lv}} ≤ R[{{j_idx}}] = {{rv}} → chọn {{lv}}", STROKE_ACTIVE)
+                play_t(FadeTransform(banner, b_cmp), run_time=0.42 * sk)
                 banner = b_cmp
-                self.wait(0.65 * P)
+                if is_focus:
+                    play_t(Circumscribe(lc, color=STROKE_ACTIVE, buff=0.05), run_time=0.38 * sk)
 
-                rc[0].set_stroke(STROKE_RIGHT, width=2.4)
-                lc[0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
+                rc[0].set_stroke(STROKE_RIGHT, width=2.6)
+                lc[0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
+                play_t(lc.animate.shift(UP * 0.12), run_time=0.18 * sk, rate_func=there_and_back)
                 move_anims = [lc.animate.move_to(res_slot_pos(k_idx))]
                 i_idx += 1
                 if i_idx < len(left_vals):
-                    move_anims.append(ptr_i.animate.next_to(left_stage[i_idx], UP, buff=0.12))
+                    move_anims.append(ptr_i.animate.next_to(left_stage[i_idx], UP, buff=0.10))
                 else:
                     move_anims.append(FadeOut(ptr_i))
                 merged_cells.append(lc)
                 merged_nums.append(lv)
             else:
-                b_cmp = make_banner(f"Compare L[{{i_idx}}] = {{lv}}  >  R[{{j_idx}}] = {{rv}}   ->   pick {{rv}}", STROKE_ACTIVE)
-                self.play(FadeTransform(banner, b_cmp), run_time=0.55 * P)
+                b_cmp = make_banner(f"{{tag_txt}}L[{{i_idx}}] = {{lv}} > R[{{j_idx}}] = {{rv}} → chọn {{rv}}", STROKE_ACTIVE)
+                play_t(FadeTransform(banner, b_cmp), run_time=0.42 * sk)
                 banner = b_cmp
-                self.wait(0.65 * P)
+                if is_focus:
+                    play_t(Circumscribe(rc, color=STROKE_ACTIVE, buff=0.05), run_time=0.38 * sk)
 
-                lc[0].set_stroke(STROKE_LEFT, width=2.4)
-                rc[0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
+                lc[0].set_stroke(STROKE_LEFT, width=2.6)
+                rc[0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
+                play_t(rc.animate.shift(UP * 0.12), run_time=0.18 * sk, rate_func=there_and_back)
                 move_anims = [rc.animate.move_to(res_slot_pos(k_idx))]
                 j_idx += 1
                 if j_idx < len(right_vals):
-                    move_anims.append(ptr_j.animate.next_to(right_stage[j_idx], UP, buff=0.12))
+                    move_anims.append(ptr_j.animate.next_to(right_stage[j_idx], UP, buff=0.10))
                 else:
                     move_anims.append(FadeOut(ptr_j))
                 merged_cells.append(rc)
                 merged_nums.append(rv)
 
-            p_step = make_pill(f"Merged [{{k_idx + 1}}/{{n}}]: {{merged_nums}}", stroke_c=STROKE_SORTED)
-            self.play(*move_anims, FadeTransform(pill, p_step), run_time=0.95 * P)
+            p_step = make_pill(f"Đã trộn [{{k_idx + 1}}/{{n}}]: {{merged_nums}}", stroke_c=STROKE_SORTED)
+            play_t(*move_anims, FadeTransform(pill, p_step), run_time=0.75 * sk, rate_func=smooth)
             pill = p_step
-            self.wait(0.45 * P)
+            finish_step(step_num, (0.45 if is_focus else 0.22) * P)
             k_idx += 1
 
-        # Sao chép các phần tử còn sót lại ở nửa trái hoặc nửa phải
         while i_idx < len(left_vals):
+            step_num = 4 + k_idx
+            sk = step_scale(step_num, 1.3 * P, 0.7 * P if FAST_FORWARD else P)
             lv = left_vals[i_idx]
             lc = left_stage[i_idx]
-            b_rem = make_banner(f"Right exhausted -> copy remaining Left element {{lv}}", STROKE_SORTED)
-            lc[0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
+            b_rem = make_banner(f"Nửa phải hết → chép phần tử còn lại bên trái: {{lv}}", STROKE_SORTED)
+            lc[0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
             move_anims = [FadeTransform(banner, b_rem), lc.animate.move_to(res_slot_pos(k_idx))]
             i_idx += 1
             if i_idx < len(left_vals):
-                move_anims.append(ptr_i.animate.next_to(left_stage[i_idx], UP, buff=0.12))
+                move_anims.append(ptr_i.animate.next_to(left_stage[i_idx], UP, buff=0.10))
             else:
                 move_anims.append(FadeOut(ptr_i))
             merged_cells.append(lc)
             merged_nums.append(lv)
-            p_step = make_pill(f"Merged [{{k_idx + 1}}/{{n}}]: {{merged_nums}}", stroke_c=STROKE_SORTED)
-            self.play(*move_anims, FadeTransform(pill, p_step), run_time=0.9 * P)
+            p_step = make_pill(f"Đã trộn [{{k_idx + 1}}/{{n}}]: {{merged_nums}}", stroke_c=STROKE_SORTED)
+            play_t(*move_anims, FadeTransform(pill, p_step), run_time=0.72 * sk, rate_func=smooth)
             banner, pill = b_rem, p_step
-            self.wait(0.4 * P)
+            finish_step(step_num, 0.28 * P)
             k_idx += 1
 
         while j_idx < len(right_vals):
+            step_num = 4 + k_idx
+            sk = step_scale(step_num, 1.3 * P, 0.7 * P if FAST_FORWARD else P)
             rv = right_vals[j_idx]
             rc = right_stage[j_idx]
-            b_rem = make_banner(f"Left exhausted -> copy remaining Right element {{rv}}", STROKE_SORTED)
-            rc[0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
+            b_rem = make_banner(f"Nửa trái hết → chép phần tử còn lại bên phải: {{rv}}", STROKE_SORTED)
+            rc[0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
             move_anims = [FadeTransform(banner, b_rem), rc.animate.move_to(res_slot_pos(k_idx))]
             j_idx += 1
             if j_idx < len(right_vals):
-                move_anims.append(ptr_j.animate.next_to(right_stage[j_idx], UP, buff=0.12))
+                move_anims.append(ptr_j.animate.next_to(right_stage[j_idx], UP, buff=0.10))
             else:
                 move_anims.append(FadeOut(ptr_j))
             merged_cells.append(rc)
             merged_nums.append(rv)
-            p_step = make_pill(f"Merged [{{k_idx + 1}}/{{n}}]: {{merged_nums}}", stroke_c=STROKE_SORTED)
-            self.play(*move_anims, FadeTransform(pill, p_step), run_time=0.9 * P)
+            p_step = make_pill(f"Đã trộn [{{k_idx + 1}}/{{n}}]: {{merged_nums}}", stroke_c=STROKE_SORTED)
+            play_t(*move_anims, FadeTransform(pill, p_step), run_time=0.72 * sk, rate_func=smooth)
             banner, pill = b_rem, p_step
-            self.wait(0.4 * P)
+            finish_step(step_num, 0.28 * P)
             k_idx += 1
 
-        # Hoàn tất toàn bộ mảng đã sắp xếp
-        b_done = make_banner("Sorted Complete! Merge Sort guarantees O(n log n) in all cases", STROKE_SORTED)
-        p_done = make_pill(f"Sorted: {{merged_nums}}", stroke_c=STROKE_SORTED, text_c="#bbf7d0")
-        self.play(
+        outro_k = 4 + n
+        s_end = step_scale(outro_k, 1.9 * P, P)
+        b_done = make_banner("Hoàn tất Merge Sort! Độ phức tạp luôn là O(n log n)", STROKE_SORTED)
+        p_done = make_pill(f"Kết quả: {{merged_nums}}", stroke_c=STROKE_SORTED)
+        play_t(
             FadeOut(empty_slots), FadeOut(left_tag), FadeOut(right_tag),
             FadeTransform(banner, b_done),
             FadeTransform(pill, p_done),
-            run_time=0.8 * P,
+            run_time=0.65 * s_end,
         )
-        self.play(*[Indicate(c, color=STROKE_SORTED, scale_factor=1.06) for c in merged_cells], run_time=0.8 * P)
-        self.wait(2.0 * P)
+        play_t(*[Indicate(c, color=STROKE_SORTED, scale_factor=1.06) for c in merged_cells], run_time=0.7 * s_end)
+        finish_step(outro_k, 1.4 * P)
 '''
 
 
 def render_selection_sort_template(params: dict[str, Any] | None = None) -> str:
-    """Sinh code Manim tham số hóa ĐẦY ĐỦ cho Selection Sort (nhịp độ chậm, có nhãn min & hoán đổi vòng cung)."""
+    """Sinh code Manim tham số hóa ĐẦY ĐỦ cho Selection Sort (bảng màu ấm, nhịp có điểm nhấn, đồng bộ bước)."""
     params = params or {}
     arr = _sanitize_int_array(params.get("array"), default=[29, 10, 14, 37, 13, 8])
     title_text = str(params.get("title") or "Selection Sort — Full Algorithm Trace")[:60]
     pace = _sanitize_pace(params.get("pace"), default=1.0)
+    default_focus = {1, 2} if len(arr) >= 4 else {1}
+    prelude = _template_preamble(arr=arr, pace=pace, params=params, default_focus=default_focus)
 
-    return f'''from manim import *
-import numpy as np
-
-
-class GeneratedScene(Scene):
-    def construct(self):
-        self.camera.background_color = "#0f172a"
-        BG_DEFAULT = "#1e293b"
-        STROKE_DEFAULT = "#64748b"
-        BG_SCAN = "#1e3a5f"
-        STROKE_SCAN = "#38bdf8"
-        BG_MIN = "#78350f"
-        STROKE_MIN = "#f59e0b"
-        BG_SORTED = "#064e3b"
-        STROKE_SORTED = "#10b981"
-        TEXT_WHITE = "#f8fafc"
-        TEXT_MUTED = "#94a3b8"
-
-        P = {pace!r}
-        values = {arr!r}
-        n = len(values)
-        box_w = min(1.15, 8.8 / max(n, 1))
+    return prelude + f'''
+        box_w = min(1.22, 8.8 / max(n, 1))
         box_h = box_w
         gap = 0.25
         step_x = box_w + gap
         start_x = -((n - 1) * step_x) / 2.0
-        base_y = -0.2
+        base_y = -0.15
 
         def slot_pos(idx):
             return np.array([start_x + idx * step_x, base_y, 0.0])
 
-        title = Text({title_text!r}, font_size=30, weight=BOLD, color=TEXT_WHITE).to_edge(UP, buff=0.35)
+        title = Text({title_text!r}, font_size=34, weight=BOLD, color=TEXT_PRIMARY).to_edge(UP, buff=0.32)
         if title.width > 12.2:
             title.scale_to_fit_width(12.2)
 
-        def make_banner(txt, col=STROKE_SCAN):
-            b = Text(txt, font_size=22, color=col).next_to(title, DOWN, buff=0.25)
+        def make_banner(txt, col=STROKE_COMPARE):
+            b = Text(txt, font_size=24, weight=BOLD, color=col).next_to(title, DOWN, buff=0.22)
             if b.width > 12.2:
                 b.scale_to_fit_width(12.2)
             return b
 
         cells = []
         idx_labels = VGroup()
+        num_fz = 32 if n <= 6 else 26
         for i, v in enumerate(values):
-            rect = RoundedRectangle(width=box_w, height=box_h, corner_radius=0.14, fill_color=BG_DEFAULT, fill_opacity=1.0, stroke_color=STROKE_DEFAULT, stroke_width=2.5)
-            num = Text(str(v), font_size=28, weight=BOLD, color=TEXT_WHITE)
+            rect = RoundedRectangle(width=box_w, height=box_h, corner_radius=CORNER_R, fill_color=BG_DEFAULT, fill_opacity=1.0, stroke_color=STROKE_DEFAULT, stroke_width=2.8)
+            num = Text(str(v), font_size=num_fz, weight=BOLD, color=TEXT_PRIMARY)
             cells.append(VGroup(rect, num).move_to(slot_pos(i)))
-            idx_labels.add(Text(str(i), font_size=18, color=TEXT_MUTED).next_to(slot_pos(i), DOWN, buff=box_h / 2 + 0.2))
+            idx_labels.add(Text(str(i), font_size=20, color=TEXT_MUTED).next_to(slot_pos(i), DOWN, buff=box_h / 2 + 0.18))
 
-        banner = make_banner(f"Input array: {{values}} -> find min in unsorted region each pass")
-        self.play(FadeIn(title), FadeIn(banner), FadeIn(VGroup(*cells)), FadeIn(idx_labels), run_time=1.2 * P)
-        self.wait(1.0 * P)
+        banner = make_banner(f"Mảng đầu vào: {{values}} → mỗi lượt chọn phần tử nhỏ nhất", ACCENT_BANNER)
+        legend = make_legend("Đang quét")
+        s0 = step_scale(0, 1.4 * P, P)
+        play_t(FadeIn(title), FadeIn(banner), FadeIn(VGroup(*cells)), FadeIn(idx_labels), FadeIn(legend), run_time=1.0 * s0)
+        finish_step(0, 0.6 * P)
 
         arr_state = list(values)
+        max_focus = max(FOCUS_SET) if FOCUS_SET else 1
         for i in range(n - 1):
+            pass_num = i + 1
+            is_focus = pass_num in FOCUS_SET
+            is_ff = FAST_FORWARD and (not is_focus) and (pass_num > max_focus)
+            base_s = 1.1 * P if is_focus else (0.42 * P if is_ff else 0.85 * P)
+            est_dur = (2.6 + (n - 1 - i) * (0.45 if is_ff else 0.75)) * base_s
+            sc = step_scale(pass_num, est_dur, base_s)
+
             min_idx = i
-            cells[min_idx][0].set_fill(BG_MIN).set_stroke(STROKE_MIN, width=3.8)
-            min_tag = Text("min", font_size=18, weight=BOLD, color=STROKE_MIN).next_to(slot_pos(min_idx), UP, buff=box_h / 2 + 0.16)
-            b_pass = make_banner(f"Pass {{i + 1}}: Scan unsorted [{{i}}..{{n - 1}}] -> initial min = {{arr_state[min_idx]}}", STROKE_MIN)
-            self.play(FadeTransform(banner, b_pass), FadeIn(min_tag), run_time=0.65 * P)
+            cells[min_idx][0].set_fill(BG_ACTIVE).set_stroke(STROKE_ACTIVE, width=4.0)
+            min_tag = Text("min", font_size=20, weight=BOLD, color=STROKE_ACTIVE).next_to(slot_pos(min_idx), UP, buff=box_h / 2 + 0.14)
+            tag_txt = "[Trọng tâm] " if is_focus else ("[Tua nhanh] " if is_ff else "")
+            b_pass = make_banner(f"{{tag_txt}}Lượt {{pass_num}}: Quét [{{i}}..{{n - 1}}] → min tạm = {{arr_state[min_idx]}}", STROKE_ACTIVE)
+            play_t(FadeTransform(banner, b_pass), FadeIn(min_tag), run_time=0.52 * sc)
             banner = b_pass
-            self.wait(0.55 * P)
 
             for j in range(i + 1, n):
-                cells[j][0].set_fill(BG_SCAN).set_stroke(STROKE_SCAN, width=3.4)
-                self.wait(0.32 * P)
+                cells[j][0].set_fill(BG_COMPARE).set_stroke(STROKE_COMPARE, width=3.5)
+                wait_t((0.26 if is_focus else 0.12) * sc)
                 if arr_state[j] < arr_state[min_idx]:
-                    cells[min_idx][0].set_fill(BG_DEFAULT).set_stroke(STROKE_DEFAULT, width=2.5)
+                    cells[min_idx][0].set_fill(BG_DEFAULT).set_stroke(STROKE_DEFAULT, width=2.8)
                     min_idx = j
-                    cells[min_idx][0].set_fill(BG_MIN).set_stroke(STROKE_MIN, width=3.8)
-                    b_new = make_banner(f"Pass {{i + 1}}: Found smaller min = {{arr_state[min_idx]}} at index [{{min_idx}}]", STROKE_MIN)
-                    self.play(
+                    cells[min_idx][0].set_fill(BG_ACTIVE).set_stroke(STROKE_ACTIVE, width=4.0)
+                    b_new = make_banner(f"{{tag_txt}}Cập nhật min mới = {{arr_state[min_idx]}} tại [{{min_idx}}]", STROKE_ACTIVE)
+                    play_t(
                         FadeTransform(banner, b_new),
-                        min_tag.animate.next_to(slot_pos(min_idx), UP, buff=box_h / 2 + 0.16),
-                        Indicate(cells[min_idx], color=STROKE_MIN),
-                        run_time=0.65 * P,
+                        min_tag.animate.next_to(slot_pos(min_idx), UP, buff=box_h / 2 + 0.14),
+                        Indicate(cells[min_idx], color=STROKE_ACTIVE),
+                        run_time=0.52 * sc,
                     )
                     banner = b_new
-                    self.wait(0.4 * P)
                 else:
-                    cells[j][0].set_fill(BG_DEFAULT).set_stroke(STROKE_DEFAULT, width=2.5)
+                    cells[j][0].set_fill(BG_DEFAULT).set_stroke(STROKE_DEFAULT, width=2.8)
 
             if min_idx != i:
-                b_sw = make_banner(f"Swap index [{{i}}] ({{arr_state[i]}}) <-> min [{{min_idx}}] ({{arr_state[min_idx]}})", STROKE_SORTED)
+                if is_focus and not step_durs:
+                    zoom_focus((slot_pos(i) + slot_pos(min_idx)) / 2.0, factor=0.86, rt=0.35 * sc)
+                b_sw = make_banner(f"{{tag_txt}}Đổi chỗ [{{i}}] ({{arr_state[i]}}) ↔ min [{{min_idx}}] ({{arr_state[min_idx]}})", STROKE_SORTED)
+                play_t(cells[i].animate.shift(UP * 0.14), cells[min_idx].animate.shift(UP * 0.14), run_time=0.22 * sc, rate_func=there_and_back)
                 arr_state[i], arr_state[min_idx] = arr_state[min_idx], arr_state[i]
                 cells[i], cells[min_idx] = cells[min_idx], cells[i]
-                cells[i][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
-                self.play(
+                cells[i][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
+                play_t(
                     FadeTransform(banner, b_sw),
                     FadeOut(min_tag),
-                    cells[i].animate(path_arc=-0.8).move_to(slot_pos(i)),
-                    cells[min_idx].animate(path_arc=-0.8).move_to(slot_pos(min_idx)),
-                    run_time=1.05 * P,
+                    cells[i].animate(path_arc=-0.75).move_to(slot_pos(i)),
+                    cells[min_idx].animate(path_arc=-0.75).move_to(slot_pos(min_idx)),
+                    run_time=0.85 * sc,
+                    rate_func=smooth,
                 )
                 banner = b_sw
+                if is_focus and not step_durs:
+                    zoom_reset(rt=0.32 * sc)
             else:
-                cells[i][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
-                b_keep = make_banner(f"Index [{{i}}] ({{arr_state[i]}}) is already minimum -> lock sorted", STROKE_SORTED)
-                self.play(FadeTransform(banner, b_keep), FadeOut(min_tag), run_time=0.65 * P)
+                cells[i][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
+                b_keep = make_banner(f"{{tag_txt}}[{{i}}] ({{arr_state[i]}}) đã nhỏ nhất → giữ nguyên", STROKE_SORTED)
+                play_t(FadeTransform(banner, b_keep), FadeOut(min_tag), run_time=0.5 * sc)
                 banner = b_keep
-            self.wait(0.75 * P)
+            finish_step(pass_num, (0.6 if is_focus else 0.25) * P)
 
-        cells[n - 1][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
-        b_done = make_banner(f"Sorted Complete — O(n^2) comparisons, O(n) swaps: {{arr_state}}", STROKE_SORTED)
-        self.play(FadeTransform(banner, b_done), run_time=0.7 * P)
-        self.play(*[Indicate(c, color=STROKE_SORTED, scale_factor=1.06) for c in cells], run_time=0.75 * P)
-        self.wait(1.8 * P)
+        s_end = step_scale(n, 1.8 * P, P)
+        cells[n - 1][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
+        b_done = make_banner(f"Hoàn tất Selection Sort — O(n^2) so sánh, O(n) hoán đổi: {{arr_state}}", STROKE_SORTED)
+        play_t(FadeTransform(banner, b_done), run_time=0.55 * s_end)
+        play_t(*[Indicate(c, color=STROKE_SORTED, scale_factor=1.06) for c in cells], run_time=0.7 * s_end)
+        finish_step(n, 1.4 * P)
 '''
 
 
 def render_bubble_sort_template(params: dict[str, Any] | None = None) -> str:
-    """Sinh code Manim tham số hóa ĐẦY ĐỦ cho Bubble Sort (nhịp độ chậm, rõ từng cặp so sánh & hoán đổi)."""
+    """Sinh code Manim tham số hóa ĐẦY ĐỦ cho Bubble Sort (bảng màu ấm, nhịp có điểm nhấn, đồng bộ bước)."""
     params = params or {}
     arr = _sanitize_int_array(params.get("array"), default=[52, 18, 41, 9, 33, 24])
     title_text = str(params.get("title") or "Bubble Sort — Full Algorithm Trace")[:60]
     pace = _sanitize_pace(params.get("pace"), default=1.0)
+    default_focus = {1, 2} if len(arr) >= 4 else {1}
+    prelude = _template_preamble(arr=arr, pace=pace, params=params, default_focus=default_focus)
 
-    return f'''from manim import *
-import numpy as np
-
-
-class GeneratedScene(Scene):
-    def construct(self):
-        self.camera.background_color = "#0f172a"
-        BG_DEFAULT = "#1e293b"
-        STROKE_DEFAULT = "#64748b"
-        BG_ACTIVE = "#78350f"
-        STROKE_ACTIVE = "#f59e0b"
-        BG_SORTED = "#064e3b"
-        STROKE_SORTED = "#10b981"
-        TEXT_WHITE = "#f8fafc"
-        TEXT_MUTED = "#94a3b8"
-
-        P = {pace!r}
-        values = {arr!r}
-        n = len(values)
-        box_w = min(1.15, 8.8 / max(n, 1))
+    return prelude + f'''
+        box_w = min(1.22, 8.8 / max(n, 1))
         box_h = box_w
         gap = 0.25
         step_x = box_w + gap
         start_x = -((n - 1) * step_x) / 2.0
-        base_y = -0.2
+        base_y = -0.15
 
         def slot_pos(idx):
             return np.array([start_x + idx * step_x, base_y, 0.0])
 
-        title = Text({title_text!r}, font_size=30, weight=BOLD, color=TEXT_WHITE).to_edge(UP, buff=0.35)
+        title = Text({title_text!r}, font_size=34, weight=BOLD, color=TEXT_PRIMARY).to_edge(UP, buff=0.32)
         if title.width > 12.2:
             title.scale_to_fit_width(12.2)
 
-        def make_banner(txt, col="#38bdf8"):
-            b = Text(txt, font_size=22, color=col).next_to(title, DOWN, buff=0.25)
+        def make_banner(txt, col=ACCENT_BANNER):
+            b = Text(txt, font_size=24, weight=BOLD, color=col).next_to(title, DOWN, buff=0.22)
             if b.width > 12.2:
                 b.scale_to_fit_width(12.2)
             return b
 
         cells = []
         idx_labels = VGroup()
+        num_fz = 32 if n <= 6 else 26
         for i, v in enumerate(values):
-            rect = RoundedRectangle(width=box_w, height=box_h, corner_radius=0.14, fill_color=BG_DEFAULT, fill_opacity=1.0, stroke_color=STROKE_DEFAULT, stroke_width=2.5)
-            num = Text(str(v), font_size=28, weight=BOLD, color=TEXT_WHITE)
+            rect = RoundedRectangle(width=box_w, height=box_h, corner_radius=CORNER_R, fill_color=BG_DEFAULT, fill_opacity=1.0, stroke_color=STROKE_DEFAULT, stroke_width=2.8)
+            num = Text(str(v), font_size=num_fz, weight=BOLD, color=TEXT_PRIMARY)
             cells.append(VGroup(rect, num).move_to(slot_pos(i)))
-            idx_labels.add(Text(str(i), font_size=18, color=TEXT_MUTED).next_to(slot_pos(i), DOWN, buff=box_h / 2 + 0.2))
+            idx_labels.add(Text(str(i), font_size=20, color=TEXT_MUTED).next_to(slot_pos(i), DOWN, buff=box_h / 2 + 0.18))
 
-        banner = make_banner(f"Input array: {{values}} -> bubble largest element to the right")
-        self.play(FadeIn(title), FadeIn(banner), FadeIn(VGroup(*cells)), FadeIn(idx_labels), run_time=1.2 * P)
-        self.wait(1.0 * P)
+        banner = make_banner(f"Mảng đầu vào: {{values}} → đẩy dần phần tử lớn nhất sang phải", STROKE_COMPARE)
+        legend = make_legend("Cặp kề nhau")
+        s0 = step_scale(0, 1.4 * P, P)
+        play_t(FadeIn(title), FadeIn(banner), FadeIn(VGroup(*cells)), FadeIn(idx_labels), FadeIn(legend), run_time=1.0 * s0)
+        finish_step(0, 0.6 * P)
 
         arr_state = list(values)
+        max_focus = max(FOCUS_SET) if FOCUS_SET else 1
+        step_k = 0
         for p in range(n - 1):
+            step_k += 1
+            is_focus = step_k in FOCUS_SET
+            is_ff = FAST_FORWARD and (not is_focus) and (step_k > max_focus)
+            base_s = 1.1 * P if is_focus else (0.42 * P if is_ff else 0.85 * P)
+            est_dur = (2.2 + (n - 1 - p) * (0.55 if is_ff else 0.95)) * base_s
+            sc = step_scale(step_k, est_dur, base_s)
+
             swapped = False
-            b_p = make_banner(f"Pass {{p + 1}}: Compare adjacent pairs in [0..{{n - 1 - p}}]", STROKE_ACTIVE)
-            self.play(FadeTransform(banner, b_p), run_time=0.6 * P)
+            tag_txt = "[Trọng tâm] " if is_focus else ("[Tua nhanh] " if is_ff else "")
+            b_p = make_banner(f"{{tag_txt}}Lượt {{p + 1}}: So sánh các cặp liền kề [0..{{n - 1 - p}}]", STROKE_ACTIVE)
+            play_t(FadeOut(banner), FadeIn(b_p), run_time=0.35 * sc)
             banner = b_p
-            self.wait(0.55 * P)
+
+            if is_focus and not step_durs:
+                zoom_focus(slot_pos((n - 1 - p) // 2), factor=0.88, rt=0.30 * sc)
 
             for j in range(n - 1 - p):
-                cells[j][0].set_fill(BG_ACTIVE).set_stroke(STROKE_ACTIVE, width=3.5)
-                cells[j + 1][0].set_fill(BG_ACTIVE).set_stroke(STROKE_ACTIVE, width=3.5)
-                self.wait(0.45 * P)
+                cells[j][0].set_fill(BG_ACTIVE).set_stroke(STROKE_ACTIVE, width=3.6)
+                cells[j + 1][0].set_fill(BG_COMPARE).set_stroke(STROKE_COMPARE, width=3.6)
+                if not is_ff:
+                    wait_t((0.24 if is_focus else 0.12) * sc)
                 if arr_state[j] > arr_state[j + 1]:
                     swapped = True
+                    if not is_ff:
+                        play_t(cells[j].animate.shift(UP * 0.12), cells[j + 1].animate.shift(UP * 0.12), run_time=0.16 * sc, rate_func=there_and_back)
                     arr_state[j], arr_state[j + 1] = arr_state[j + 1], arr_state[j]
                     cells[j], cells[j + 1] = cells[j + 1], cells[j]
-                    self.play(
+                    play_t(
                         cells[j].animate(path_arc=-0.65).move_to(slot_pos(j)),
                         cells[j + 1].animate(path_arc=-0.65).move_to(slot_pos(j + 1)),
-                        run_time=0.72 * P,
+                        run_time=(0.60 if is_focus else 0.40) * sc,
+                        rate_func=smooth,
                     )
-                    self.wait(0.28 * P)
-                else:
-                    self.wait(0.32 * P)
-                cells[j][0].set_fill(BG_DEFAULT).set_stroke(STROKE_DEFAULT, width=2.5)
-                cells[j + 1][0].set_fill(BG_DEFAULT).set_stroke(STROKE_DEFAULT, width=2.5)
+                elif not is_ff:
+                    wait_t(0.10 * sc)
+                cells[j][0].set_fill(BG_DEFAULT).set_stroke(STROKE_DEFAULT, width=2.8)
+                cells[j + 1][0].set_fill(BG_DEFAULT).set_stroke(STROKE_DEFAULT, width=2.8)
 
             locked = n - 1 - p
-            cells[locked][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
-            self.play(Indicate(cells[locked], color=STROKE_SORTED, scale_factor=1.08), run_time=0.55 * P)
-            self.wait(0.45 * P)
+            cells[locked][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
+            play_t(Indicate(cells[locked], color=STROKE_SORTED, scale_factor=1.08), run_time=0.42 * sc)
+            if is_focus and not step_durs:
+                zoom_reset(rt=0.30 * sc)
             if not swapped:
                 for k in range(locked):
-                    cells[k][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
+                    cells[k][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
+                finish_step(step_k, 0.35 * P)
                 break
+            finish_step(step_k, (0.55 if is_focus else 0.25) * P)
 
-        cells[0][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
-        b_done = make_banner(f"Sorted Complete — Bubble Sort: {{arr_state}}", STROKE_SORTED)
-        self.play(FadeTransform(banner, b_done), run_time=0.65 * P)
-        self.play(*[Indicate(c, color=STROKE_SORTED, scale_factor=1.06) for c in cells], run_time=0.75 * P)
-        self.wait(1.8 * P)
+        outro_k = step_k + 1
+        s_end = step_scale(outro_k, 1.8 * P, P)
+        cells[0][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
+        b_done = make_banner(f"Hoàn tất Bubble Sort: {{arr_state}}", STROKE_SORTED)
+        play_t(FadeOut(banner), FadeIn(b_done), run_time=0.40 * s_end)
+        play_t(*[Indicate(c, color=STROKE_SORTED, scale_factor=1.06) for c in cells], run_time=0.7 * s_end)
+        finish_step(outro_k, 1.4 * P)
 '''
 
 
 def render_quicksort_template(params: dict[str, Any] | None = None) -> str:
-    """Sinh code Manim tham số hóa ĐẦY ĐỦ cho QuickSort (Lomuto Partition, chậm rãi, nhãn pivot & swap vòng cung)."""
+    """Sinh code Manim tham số hóa ĐẦY ĐỦ cho QuickSort (Lomuto, bảng màu ấm, điểm nhấn pivot & đồng bộ bước)."""
     params = params or {}
     arr = _sanitize_int_array(params.get("array"), default=[38, 12, 45, 7, 29, 21])
     title_text = str(params.get("title") or "QuickSort (Lomuto) — Full Algorithm Trace")[:60]
     pace = _sanitize_pace(params.get("pace"), default=1.0)
+    prelude = _template_preamble(arr=arr, pace=pace, params=params, default_focus={1})
 
-    return f'''from manim import *
-import numpy as np
+    return prelude + f'''
+        BG_PIVOT = BG_ACTIVE
+        STROKE_PIVOT = STROKE_ACTIVE
+        BG_LE = BG_COMPARE
+        STROKE_LE = STROKE_COMPARE
 
-
-class GeneratedScene(Scene):
-    def construct(self):
-        self.camera.background_color = "#0f172a"
-        BG_DEFAULT = "#1e293b"
-        STROKE_DEFAULT = "#64748b"
-        BG_PIVOT = "#78350f"
-        STROKE_PIVOT = "#f59e0b"
-        BG_LE = "#1e3a5f"
-        STROKE_LE = "#38bdf8"
-        BG_SORTED = "#064e3b"
-        STROKE_SORTED = "#10b981"
-        TEXT_WHITE = "#f8fafc"
-        TEXT_MUTED = "#94a3b8"
-
-        P = {pace!r}
-        values = {arr!r}
-        n = len(values)
-        box_w = min(1.15, 8.8 / max(n, 1))
+        box_w = min(1.22, 8.8 / max(n, 1))
         box_h = box_w
         gap = 0.25
         step_x = box_w + gap
         start_x = -((n - 1) * step_x) / 2.0
-        base_y = -0.2
+        base_y = -0.15
 
         def slot_pos(idx):
             return np.array([start_x + idx * step_x, base_y, 0.0])
 
-        title = Text({title_text!r}, font_size=30, weight=BOLD, color=TEXT_WHITE).to_edge(UP, buff=0.35)
+        title = Text({title_text!r}, font_size=34, weight=BOLD, color=TEXT_PRIMARY).to_edge(UP, buff=0.32)
         if title.width > 12.2:
             title.scale_to_fit_width(12.2)
 
         def make_banner(txt, col=STROKE_LE):
-            b = Text(txt, font_size=22, color=col).next_to(title, DOWN, buff=0.25)
+            b = Text(txt, font_size=24, weight=BOLD, color=col).next_to(title, DOWN, buff=0.22)
             if b.width > 12.2:
                 b.scale_to_fit_width(12.2)
             return b
 
         cells = []
         idx_labels = VGroup()
+        num_fz = 32 if n <= 6 else 26
         for i, v in enumerate(values):
-            rect = RoundedRectangle(width=box_w, height=box_h, corner_radius=0.14, fill_color=BG_DEFAULT, fill_opacity=1.0, stroke_color=STROKE_DEFAULT, stroke_width=2.5)
-            num = Text(str(v), font_size=28, weight=BOLD, color=TEXT_WHITE)
+            rect = RoundedRectangle(width=box_w, height=box_h, corner_radius=CORNER_R, fill_color=BG_DEFAULT, fill_opacity=1.0, stroke_color=STROKE_DEFAULT, stroke_width=2.8)
+            num = Text(str(v), font_size=num_fz, weight=BOLD, color=TEXT_PRIMARY)
             cells.append(VGroup(rect, num).move_to(slot_pos(i)))
-            idx_labels.add(Text(str(i), font_size=18, color=TEXT_MUTED).next_to(slot_pos(i), DOWN, buff=box_h / 2 + 0.2))
+            idx_labels.add(Text(str(i), font_size=20, color=TEXT_MUTED).next_to(slot_pos(i), DOWN, buff=box_h / 2 + 0.18))
 
-        banner = make_banner(f"Input array: {{values}} -> recursive Lomuto Partition")
-        self.play(FadeIn(title), FadeIn(banner), FadeIn(VGroup(*cells)), FadeIn(idx_labels), run_time=1.2 * P)
-        self.wait(1.0 * P)
+        banner = make_banner(f"Mảng đầu vào: {{values}} → phân hoạch Lomuto chọn phần tử cuối làm pivot", ACCENT_BANNER)
+        legend = make_legend("≤ pivot")
+        s0 = step_scale(0, 1.4 * P, P)
+        play_t(FadeIn(title), FadeIn(banner), FadeIn(VGroup(*cells)), FadeIn(idx_labels), FadeIn(legend), run_time=1.0 * s0)
+        finish_step(0, 0.6 * P)
 
         arr_state = list(values)
         locked = set()
+        step_k = 0
+        max_focus = max(FOCUS_SET) if FOCUS_SET else 1
 
         def qsort(lo, hi):
-            nonlocal banner
+            nonlocal banner, step_k
             if lo > hi:
                 return
             if lo == hi:
                 locked.add(lo)
-                cells[lo][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
-                self.play(Indicate(cells[lo], color=STROKE_SORTED, scale_factor=1.08), run_time=0.5 * P)
-                self.wait(0.35 * P)
+                cells[lo][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
                 return
+
+            step_k += 1
+            cur_step = step_k
+            is_focus = cur_step in FOCUS_SET
+            is_ff = FAST_FORWARD and (not is_focus) and (cur_step > max_focus)
+            base_s = 1.05 * P if is_focus else (0.35 * P if is_ff else 0.78 * P)
+            est_dur = (2.6 + (hi - lo) * (0.35 if is_ff else 0.65)) * base_s
+            sc = step_scale(cur_step, est_dur, base_s)
 
             pivot_val = arr_state[hi]
             cells[hi][0].set_fill(BG_PIVOT).set_stroke(STROKE_PIVOT, width=4.0)
-            pivot_tag = Text("pivot", font_size=18, weight=BOLD, color=STROKE_PIVOT).next_to(slot_pos(hi), UP, buff=box_h / 2 + 0.16)
-            b_pv = make_banner(f"Partition [{{lo}}..{{hi}}]: Choose pivot = {{pivot_val}} (index {{hi}})", STROKE_PIVOT)
-            self.play(FadeTransform(banner, b_pv), FadeIn(pivot_tag), run_time=0.7 * P)
+            pivot_tag = Text("pivot", font_size=20, weight=BOLD, color=STROKE_PIVOT).next_to(slot_pos(hi), UP, buff=box_h / 2 + 0.14)
+            tag_txt = "[Trọng tâm] " if is_focus else ("[Tua nhanh] " if is_ff else "")
+            b_pv = make_banner(f"{{tag_txt}}Phân hoạch [{{lo}}..{{hi}}]: chọn pivot = {{pivot_val}} tại [{{hi}}]", STROKE_PIVOT)
+            play_t(FadeOut(banner), FadeIn(b_pv), FadeIn(pivot_tag), run_time=0.38 * sc)
             banner = b_pv
-            self.wait(0.75 * P)
+            if is_focus:
+                play_t(Circumscribe(cells[hi], color=STROKE_PIVOT, buff=0.06), run_time=0.40 * sc)
+                if not step_durs:
+                    zoom_focus((slot_pos(lo) + slot_pos(hi)) / 2.0, factor=0.87, rt=0.28 * sc)
 
             i = lo - 1
             for j in range(lo, hi):
                 cells[j][0].set_stroke(STROKE_PIVOT, width=3.4)
-                self.wait(0.4 * P)
+                if not is_ff:
+                    wait_t((0.20 if is_focus else 0.10) * sc)
                 if arr_state[j] <= pivot_val:
                     i += 1
                     cells[j][0].set_fill(BG_LE).set_stroke(STROKE_LE, width=3.2)
                     if i != j:
+                        if not is_ff:
+                            play_t(cells[i].animate.shift(UP * 0.12), cells[j].animate.shift(UP * 0.12), run_time=0.16 * sc, rate_func=there_and_back)
                         arr_state[i], arr_state[j] = arr_state[j], arr_state[i]
                         cells[i], cells[j] = cells[j], cells[i]
-                        self.play(
-                            cells[i].animate(path_arc=-0.8).move_to(slot_pos(i)),
-                            cells[j].animate(path_arc=-0.8).move_to(slot_pos(j)),
-                            run_time=0.85 * P,
+                        play_t(
+                            cells[i].animate(path_arc=-0.75).move_to(slot_pos(i)),
+                            cells[j].animate(path_arc=-0.75).move_to(slot_pos(j)),
+                            run_time=(0.65 if is_focus else 0.42) * sc,
+                            rate_func=smooth,
                         )
-                        self.wait(0.35 * P)
-                    else:
-                        self.wait(0.4 * P)
                 else:
-                    cells[j][0].set_stroke(STROKE_DEFAULT, width=2.5)
-                    self.wait(0.25 * P)
+                    cells[j][0].set_stroke(STROKE_DEFAULT, width=2.8)
 
             p_idx = i + 1
             if p_idx != hi:
+                if not is_ff:
+                    play_t(cells[p_idx].animate.shift(UP * 0.14), cells[hi].animate.shift(UP * 0.14), run_time=0.18 * sc, rate_func=there_and_back)
                 arr_state[p_idx], arr_state[hi] = arr_state[hi], arr_state[p_idx]
                 cells[p_idx], cells[hi] = cells[hi], cells[p_idx]
-                self.play(
-                    cells[p_idx].animate(path_arc=-0.8).move_to(slot_pos(p_idx)),
-                    cells[hi].animate(path_arc=-0.8).move_to(slot_pos(hi)),
-                    pivot_tag.animate.next_to(slot_pos(p_idx), UP, buff=box_h / 2 + 0.16),
-                    run_time=0.95 * P,
+                play_t(
+                    cells[p_idx].animate(path_arc=-0.75).move_to(slot_pos(p_idx)),
+                    cells[hi].animate(path_arc=-0.75).move_to(slot_pos(hi)),
+                    pivot_tag.animate.next_to(slot_pos(p_idx), UP, buff=box_h / 2 + 0.14),
+                    run_time=0.72 * sc,
+                    rate_func=smooth,
                 )
-                self.wait(0.35 * P)
 
             locked.add(p_idx)
             for k in range(lo, hi + 1):
                 if k in locked:
-                    cells[k][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
+                    cells[k][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
                 else:
-                    cells[k][0].set_fill(BG_DEFAULT).set_stroke(STROKE_DEFAULT, width=2.5)
+                    cells[k][0].set_fill(BG_DEFAULT).set_stroke(STROKE_DEFAULT, width=2.8)
 
-            b_pl = make_banner(f"Pivot {{pivot_val}} placed at final index [{{p_idx}}]  ->  {{arr_state}}", STROKE_SORTED)
-            self.play(FadeTransform(banner, b_pl), FadeOut(pivot_tag), run_time=0.65 * P)
+            b_pl = make_banner(f"{{tag_txt}}Đặt pivot {{pivot_val}} vào đúng vị trí [{{p_idx}}] → {{arr_state}}", STROKE_SORTED)
+            play_t(FadeOut(banner), FadeIn(b_pl), FadeOut(pivot_tag), run_time=0.38 * sc)
             banner = b_pl
-            self.wait(0.9 * P)
+            if is_focus and not step_durs:
+                zoom_reset(rt=0.24 * sc)
+            finish_step(cur_step, (0.50 if is_focus else 0.18) * P)
 
             qsort(lo, p_idx - 1)
             qsort(p_idx + 1, hi)
 
         qsort(0, n - 1)
+        outro_k = step_k + 1
+        s_end = step_scale(outro_k, 1.5 * P, P)
         for k in range(n):
-            cells[k][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
+            cells[k][0].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
 
-        b_done = make_banner(f"Sorted Complete — QuickSort O(n log n) avg: {{arr_state}}", STROKE_SORTED)
-        self.play(FadeTransform(banner, b_done), run_time=0.65 * P)
-        self.play(*[Indicate(c, color=STROKE_SORTED, scale_factor=1.06) for c in cells], run_time=0.75 * P)
-        self.wait(1.8 * P)
+        b_done = make_banner(f"Hoàn tất QuickSort — Trung bình O(n log n): {{arr_state}}", STROKE_SORTED)
+        play_t(FadeOut(banner), FadeIn(b_done), run_time=0.40 * s_end)
+        play_t(*[Indicate(c, color=STROKE_SORTED, scale_factor=1.06) for c in cells], run_time=0.55 * s_end)
+        finish_step(outro_k, 1.1 * P)
 '''
 
 

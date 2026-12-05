@@ -7,6 +7,7 @@ from typing import Sequence
 from PIL import Image, ImageDraw, ImageFont
 
 from document_chunk.shared.logger import get_logger
+from worker.services.visual_style import get_visual_palette, hex_to_rgb
 
 logger = get_logger(__name__)
 
@@ -78,83 +79,84 @@ class SlideGenerator:
         output_path: str,
         scene_index: int = 1,
         total_scenes: int = 1,
+        theme: str = "warm",
     ) -> str:
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        palette = get_visual_palette(theme)
+        canvas_rgb = hex_to_rgb(palette.bg_canvas)
+        card_rgb = hex_to_rgb(palette.bg_card)
+        border_rgb = hex_to_rgb(palette.border_card)
+        accent_rgb = hex_to_rgb(palette.accent_banner)
+        badge_rgb = hex_to_rgb(palette.stroke_active)
+        text_rgb = hex_to_rgb(palette.text_primary)
+        bullet_rgb = hex_to_rgb(palette.text_primary if palette.name == "warm" else "#E2E8F0")
 
-        # Background canvas (Slate-950)
-        img = Image.new("RGB", (self.width, self.height), color=(15, 23, 42))
+        img = Image.new("RGB", (self.width, self.height), color=canvas_rgb)
         draw = ImageDraw.Draw(img)
 
-        # Header bar / badge
-        badge_font = _get_font(18, bold=True)
-        title_font = _get_font(38, bold=True)
-        bullet_font = _get_font(24, bold=False)
+        # Cỡ chữ lớn hơn để đọc rõ trên màn hình điện thoại (Plass 2014 / Brom 2018)
+        badge_font = _get_font(20, bold=True)
+        title_font = _get_font(44, bold=True)
+        bullet_font = _get_font(28, bold=False)
 
-        # Inner Card container: x: 80, y: 60, w: 1120, h: 600
-        card_x0, card_y0 = 80, 60
-        card_x1, card_y1 = self.width - 80, self.height - 60
-        card_radius = 20
+        card_x0, card_y0 = 70, 52
+        card_x1, card_y1 = self.width - 70, self.height - 52
+        card_radius = 24
 
-        # Draw card background (Slate-900)
         draw.rounded_rectangle(
             [card_x0, card_y0, card_x1, card_y1],
             radius=card_radius,
-            fill=(30, 41, 59),
-            outline=(51, 65, 85),
-            width=2,
+            fill=card_rgb,
+            outline=border_rgb,
+            width=3,
         )
 
-        # Top Accent gradient-like line (Blue-500)
+        # Thanh nhấn màu ấm trên đầu thẻ
         draw.rounded_rectangle(
-            [card_x0 + 20, card_y0 + 2, card_x1 - 20, card_y0 + 8],
-            radius=3,
-            fill=(59, 130, 246),
+            [card_x0 + 24, card_y0 + 3, card_x1 - 24, card_y0 + 10],
+            radius=4,
+            fill=accent_rgb,
         )
 
-        # Scene counter badge (e.g. "CẢNH 1 / 3")
         badge_text = f"CẢNH {scene_index} / {total_scenes}"
         draw.text(
-            (card_x0 + 50, card_y0 + 35),
+            (card_x0 + 52, card_y0 + 34),
             badge_text,
-            fill=(96, 165, 250),
+            fill=badge_rgb,
             font=badge_font,
         )
 
-        # Scene title (wrapped if necessary)
-        max_title_w = (card_x1 - card_x0) - 100
+        max_title_w = (card_x1 - card_x0) - 104
         title_lines = _wrap_text(title, title_font, max_title_w, draw)
-        curr_y = card_y0 + 75
-        for line in title_lines[:2]:  # max 2 lines for title
-            draw.text((card_x0 + 50, curr_y), line, fill=(248, 250, 252), font=title_font)
-            curr_y += 50
+        curr_y = card_y0 + 74
+        for line in title_lines[:2]:
+            draw.text((card_x0 + 52, curr_y), line, fill=text_rgb, font=title_font)
+            curr_y += 56
 
-        # Divider line
-        curr_y += 15
+        curr_y += 14
         draw.line(
-            [(card_x0 + 50, curr_y), (card_x1 - 50, curr_y)],
-            fill=(71, 85, 105),
-            width=1,
+            [(card_x0 + 52, curr_y), (card_x1 - 52, curr_y)],
+            fill=border_rgb,
+            width=2,
         )
-        curr_y += 35
+        curr_y += 30
 
-        # Bullets
-        max_bullet_w = (card_x1 - card_x0) - 140
-        for bullet in bullets[:5]:  # max 5 bullets per slide to avoid clutter
+        max_bullet_w = (card_x1 - card_x0) - 144
+        for bullet in bullets[:4]:
             lines = _wrap_text(bullet, bullet_font, max_bullet_w, draw)
-            # Draw bullet icon
             draw.ellipse(
-                [card_x0 + 50, curr_y + 8, card_x0 + 60, curr_y + 18],
-                fill=(59, 130, 246),
+                [card_x0 + 52, curr_y + 11, card_x0 + 64, curr_y + 23],
+                fill=accent_rgb,
             )
-            for line_idx, line in enumerate(lines):
+            for line in lines[:2]:
                 draw.text(
-                    (card_x0 + 75, curr_y),
+                    (card_x0 + 82, curr_y),
                     line,
-                    fill=(226, 232, 240),
+                    fill=bullet_rgb,
                     font=bullet_font,
                 )
-                curr_y += 36
-            curr_y += 12
+                curr_y += 42
+            curr_y += 14
 
         # Save image
         img.save(output_path, "PNG")

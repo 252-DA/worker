@@ -13,6 +13,7 @@ from threading import Lock, Semaphore, Thread
 from typing import Callable
 
 from document_chunk.shared.logger import get_logger
+from worker.services.visual_style import normalize_theme
 
 logger = get_logger(__name__)
 
@@ -85,6 +86,131 @@ def _probe_video_duration(mp4_path: str) -> float | None:
     except Exception:
         pass
     return None
+
+
+def _resolve_checkpoint_llm_role():
+    global _PREVIEW_TASK_ROLES, _PREVIEW_METADATA_STORE
+    try:
+        from ai_runtime.catalog import ENRICHMENT, MANIM_CODEGEN, QUIZ_GENERATION
+        from worker.config import get_worker_settings
+        from worker.container import TaskRoles, build_metadata_store, build_model_registry
+
+        with _PREVIEW_ROLES_LOCK:
+            if _PREVIEW_TASK_ROLES is None:
+                settings = get_worker_settings("micro_content_video")
+                _PREVIEW_TASK_ROLES = TaskRoles(build_model_registry(settings))
+                _PREVIEW_METADATA_STORE = build_metadata_store(settings)
+            selected_task = QUIZ_GENERATION
+            for candidate in (QUIZ_GENERATION, MANIM_CODEGEN, ENRICHMENT):
+                resolved = _PREVIEW_TASK_ROLES._registry.resolve(candidate)
+                key_envs = getattr(resolved.profile, "key_env", ()) or ()
+                if not key_envs or any(os.environ.get(k, "").strip() for k in key_envs):
+                    selected_task = candidate
+                    break
+            role = _PREVIEW_TASK_ROLES.role(selected_task)
+            metadata_store = _PREVIEW_METADATA_STORE
+        return role.client, role.provider, metadata_store
+    except Exception as exc:
+        logger.warning("suggest_checkpoint.catalog_fallback", error=str(exc))
+        return None, "unknown", None
+
+
+def suggest_checkpoint_payload(data: dict) -> tuple[dict, int]:
+    """Gợi ý 1 hoặc 1–2 điểm dừng dự đoán (In-Video Checkpoint) cho video/kịch bản hiện có."""
+    from worker.services.checkpoint_suggester import (
+        build_template_checkpoint,
+        suggest_scene_checkpoint,
+        suggest_script_checkpoints,
+    )
+
+    mode = str(data.get("mode") or "scene").strip().lower()
+    topic = str(data.get("topic") or "").strip()[:160]
+    course_id = str(data.get("course_id") or "").strip() or None
+
+    if mode == "scene":
+        scene = data.get("scene")
+        if not isinstance(scene, dict):
+            return ({"error": "Thiếu dữ liệu cảnh (`scene`) để gợi ý điểm dừng."}, 400)
+        try:
+            scene_index = max(0, int(data.get("scene_index") or 0))
+        except (TypeError, ValueError):
+            scene_index = 0
+        prefer_llm = bool(data.get("prefer_llm", False))
+
+        visual_mode = str(scene.get("visual_mode") or "SLIDE_STATIC").strip().upper()
+        if visual_mode == "MANIM_TEMPLATE" and not prefer_llm:
+            tpl_cp = build_template_checkpoint(
+                scene.get("manim_template"),
+                scene.get("manim_params") if isinstance(scene.get("manim_params"), dict) else None,
+            )
+            if tpl_cp is not None:
+                return (
+                    {
+                        "scene_index": scene_index,
+                        "checkpoint": tpl_cp,
+                        "source": "TEMPLATE",
+                    },
+                    200,
+                )
+
+        llm_client, llm_provider, metadata_store = _resolve_checkpoint_llm_role()
+        if llm_client is None:
+            return (
+                {"error": "Không kết nối được mô hình AI để gợi ý điểm dừng cho cảnh này."},
+                503,
+            )
+        try:
+            cp, source = suggest_scene_checkpoint(
+                scene=scene,
+                topic=topic,
+                llm_client=llm_client,
+                metadata_store=metadata_store,
+                llm_provider=llm_provider,
+                course_id=course_id,
+                prefer_llm=prefer_llm,
+            )
+            return ({"scene_index": scene_index, "checkpoint": cp, "source": source}, 200)
+        except ValueError as exc:
+            return ({"error": str(exc)}, 422)
+
+    if mode == "script":
+        scenes = data.get("scenes")
+        if not isinstance(scenes, list) or len(scenes) == 0:
+            return ({"error": "Danh sách cảnh (`scenes`) không được rỗng."}, 400)
+        try:
+            max_cp = max(1, min(3, int(data.get("max_checkpoints") or 2)))
+        except (TypeError, ValueError):
+            max_cp = 2
+
+        clean_scenes = [s for s in scenes if isinstance(s, dict)]
+        if not clean_scenes:
+            return ({"error": "Không có cảnh hợp lệ để gợi ý điểm dừng."}, 400)
+        if len(clean_scenes) <= 1:
+            return ({"checkpoints": []}, 200)
+
+        candidate_indices = [0] if len(clean_scenes) == 2 else list(range(1, len(clean_scenes) - 1))
+        needs_llm = any(
+            str(clean_scenes[i].get("visual_mode") or "SLIDE_STATIC").strip().upper() != "MANIM_TEMPLATE"
+            for i in candidate_indices
+        )
+        llm_client, llm_provider, metadata_store = (
+            _resolve_checkpoint_llm_role() if needs_llm else (None, "unknown", None)
+        )
+        try:
+            checkpoints = suggest_script_checkpoints(
+                scenes=clean_scenes,
+                topic=topic,
+                max_checkpoints=max_cp,
+                llm_client=llm_client,
+                metadata_store=metadata_store,
+                llm_provider=llm_provider,
+                course_id=course_id,
+            )
+            return ({"checkpoints": checkpoints}, 200)
+        except ValueError as exc:
+            return ({"error": str(exc)}, 422 if llm_client is not None else 503)
+
+    return ({"error": f"Chế độ gợi ý '{mode}' không hợp lệ (hỗ trợ 'scene' hoặc 'script')."}, 400)
 
 
 def _resolve_preview_manim_generator(*, need_llm: bool):
@@ -169,7 +295,7 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
     )
     if should_check_cache and not no_cache:
         cache_obj: dict = {
-            "v": 3,
+            "v": 4,
             "visual_mode": visual_mode,
         }
         if visual_mode == "MANIM_TEMPLATE":
@@ -181,6 +307,8 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
                     norm_params["pace"] = round(float(norm_params["pace"]), 2)
                 except (TypeError, ValueError):
                     norm_params["pace"] = 1.0
+            norm_params["theme"] = normalize_theme(norm_params.get("theme"))
+            norm_params["fast_forward"] = bool(norm_params.get("fast_forward", True))
             cache_obj["template_name"] = template_name
             cache_obj["template_params"] = norm_params
         else:
@@ -464,6 +592,18 @@ class HealthServer:
                     except Exception as exc:
                         logger.error("health_server.manim_preview_failed", error=str(exc), exc_info=exc)
                         self._send_json({"error": f"Lỗi render cảnh Manim xem trước: {exc}"}, status_code=500)
+                    return
+
+                if self.path == "/suggest-checkpoint":
+                    try:
+                        content_length = int(self.headers.get("Content-Length", 0))
+                        body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+                        data = json.loads(body.decode("utf-8", errors="replace")) if body else {}
+                        payload, status_code = suggest_checkpoint_payload(data)
+                        self._send_json(payload, status_code=status_code)
+                    except Exception as exc:
+                        logger.error("health_server.suggest_checkpoint_failed", error=str(exc), exc_info=exc)
+                        self._send_json({"error": f"Lỗi gợi ý điểm dừng dự đoán: {exc}"}, status_code=500)
                     return
 
                 self.send_error(404)

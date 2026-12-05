@@ -32,15 +32,34 @@ class TtsClient(ABC):
         pass
 
 
+def _sanitize_tts_rate(rate: str | None) -> str:
+    """Chuẩn hóa tốc độ đọc Edge TTS dạng '+0%', '-8%', '+10%' trong biên [-25%, +25%]."""
+    raw = str(rate or "+0%").strip()
+    m = re.fullmatch(r"([+-]?\d+)\s*%", raw)
+    if not m:
+        return "+0%"
+    val = max(-25, min(25, int(m.group(1))))
+    return f"{val:+d}%"
+
+
 class MockTtsClient(TtsClient):
     """
     Sinh file audio giả lập (im lặng) để chạy offline hoặc test mà không cần mạng.
     Tốc độ đọc trung bình tiếng Việt khoảng ~3 từ/giây (hoặc 12 ký tự/giây).
     """
 
-    async def synthesize(self, text: str, output_path: str, voice: str = "vi-VN-HoaiMyNeural") -> float:
+    async def synthesize(
+        self,
+        text: str,
+        output_path: str,
+        voice: str = "vi-VN-HoaiMyNeural",
+        rate: str = "+0%",
+    ) -> float:
+        safe_rate = _sanitize_tts_rate(rate)
+        rate_pct = int(safe_rate[:-1])
+        factor = 1.0 / max(0.75, 1.0 + rate_pct / 100.0)
         words = text.strip().split()
-        duration_seconds = max(2.0, len(words) * 0.38)
+        duration_seconds = round(max(2.0, len(words) * 0.38) * factor, 2)
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
         if output_path.endswith(".mp3"):
@@ -186,10 +205,12 @@ class EdgeTtsClient(TtsClient):
         text: str,
         output_path: str,
         voice: str = "vi-VN-HoaiMyNeural",
+        rate: str = "+0%",
     ) -> SynthesisResult:
         clean_text = text.strip()
         if not clean_text:
             clean_text = "Nội dung bài giảng."
+        safe_rate = _sanitize_tts_rate(rate)
 
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
@@ -210,6 +231,7 @@ class EdgeTtsClient(TtsClient):
                         communicate = edge_tts.Communicate(
                             clean_text,
                             v,
+                            rate=safe_rate,
                             boundary="SentenceBoundary",
                         )
                         audio_buf = bytearray()
@@ -301,7 +323,7 @@ class EdgeTtsClient(TtsClient):
 
         if self._fallback is None:
             raise RuntimeError(f"Edge TTS failed ({voice})")
-        dur = await self._fallback.synthesize(clean_text, output_path, voice)
+        dur = await self._fallback.synthesize(clean_text, output_path, voice, rate=safe_rate)
         return SynthesisResult(
             duration_seconds=dur,
             cues=[],
@@ -310,8 +332,14 @@ class EdgeTtsClient(TtsClient):
             fallback_reason=f"Edge TTS lỗi ({last_fallback_exc}); tự động dùng giọng giả lập MockTtsClient",
         )
 
-    async def synthesize(self, text: str, output_path: str, voice: str = "vi-VN-HoaiMyNeural") -> float:
-        result = await self.synthesize_with_cues(text, output_path, voice=voice)
+    async def synthesize(
+        self,
+        text: str,
+        output_path: str,
+        voice: str = "vi-VN-HoaiMyNeural",
+        rate: str = "+0%",
+    ) -> float:
+        result = await self.synthesize_with_cues(text, output_path, voice=voice, rate=rate)
         return result.duration_seconds
 
 

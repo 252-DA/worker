@@ -1,0 +1,709 @@
+"""Đồng bộ lời giảng và hoạt họa theo từng bước cho 5 mẫu thuật toán Manim."""
+from __future__ import annotations
+
+import asyncio
+import inspect
+import os
+import shutil
+from dataclasses import dataclass
+from typing import Any
+
+from document_chunk.shared.logger import get_logger
+from worker.services.manim_generator import (
+    _sanitize_focus_steps,
+    _sanitize_int_array,
+    pick_insertion_focus_passes,
+)
+from worker.services.micro_content_subtitles import (
+    SubtitleCue,
+    build_proportional_cues,
+    normalize_for_tts,
+)
+
+logger = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class AnimationStep:
+    step_index: int
+    label: str
+    narration: str
+    rate: str = "+0%"
+    pause_before_ms: int = 0
+    is_focus: bool = False
+    is_fast_forward: bool = False
+
+
+@dataclass(frozen=True)
+class StepSyncAudioResult:
+    audio_path: str
+    total_duration_seconds: float
+    cues: list[SubtitleCue]
+    step_durations_seconds: list[float]
+    step_timings: list[dict[str, Any]]
+    max_av_drift_ms: int
+    combined_narration: str
+    tts_fallback_used: bool = False
+    tts_fallback_reason: str | None = None
+    tts_fallback_provider: str | None = None
+
+
+def _arr_text(arr: list[int]) -> str:
+    return ", ".join(str(x) for x in arr)
+
+
+def _insertion_sort_steps(arr: list[int], params: dict[str, Any]) -> list[AnimationStep]:
+    focus_set = _sanitize_focus_steps(params.get("focus_steps")) or pick_insertion_focus_passes(arr)
+    fast_forward = bool(params.get("fast_forward", True))
+    max_focus = max(focus_set) if focus_set else 1
+
+    steps: list[AnimationStep] = [
+        AnimationStep(
+            step_index=0,
+            label="Giới thiệu mảng ban đầu",
+            narration=(
+                f"Mình cùng theo dõi Straight Insertion Sort trên mảng {_arr_text(arr)}. "
+                f"Phần tử đầu tiên {arr[0]} tạm coi là vùng đã sắp xếp."
+            ),
+            rate="+0%",
+        )
+    ]
+
+    sim = list(arr)
+    for current in range(1, len(sim)):
+        key_val = sim[current]
+        w = current - 1
+        shifts = 0
+        while w >= 0 and sim[w] > key_val:
+            sim[w + 1] = sim[w]
+            shifts += 1
+            w -= 1
+        target_idx = w + 1
+        sim[target_idx] = key_val
+
+        is_focus = current in focus_set
+        is_ff = fast_forward and (not is_focus) and (current > max_focus)
+        if is_focus:
+            if shifts == 0:
+                text = (
+                    f"Ở lượt {current}, ta xét {key_val}. Vì {key_val} không nhỏ hơn phần tử trước nên đứng yên ở vị trí {target_idx}."
+                )
+            elif target_idx == 0:
+                text = (
+                    f"Chú ý bước trọng tâm ở lượt {current}: số {key_val} nhỏ hơn cả {shifts} phần tử đã xếp, "
+                    f"nên ta dời chúng sang phải và chèn {key_val} về ngay đầu mảng."
+                )
+            else:
+                text = (
+                    f"Ở lượt {current}, nhấc {key_val} lên làm biến tạm. Ta so sánh và dời {shifts} số lớn hơn sang phải để chèn {key_val} vào vị trí {target_idx}."
+                )
+        elif is_ff:
+            text = (
+                f"Tua nhanh lượt {current}: đưa {key_val} sang vị trí {target_idx}."
+                if shifts > 0
+                else f"Tua nhanh lượt {current}: giữ nguyên {key_val} tại vị trí {target_idx}."
+            )
+        else:
+            text = (
+                f"Lượt {current}: chèn {key_val} về vị trí {target_idx}."
+                if shifts > 0
+                else f"Lượt {current}: {key_val} giữ nguyên ở vị trí {target_idx}."
+            )
+
+        steps.append(
+            AnimationStep(
+                step_index=current,
+                label=f"Lượt {current} (key={key_val})",
+                narration=text,
+                rate="-6%" if is_focus else ("+8%" if is_ff else "+0%"),
+                pause_before_ms=260 if is_focus else 0,
+                is_focus=is_focus,
+                is_fast_forward=is_ff,
+            )
+        )
+
+    steps.append(
+        AnimationStep(
+            step_index=len(arr),
+            label="Hoàn tất sắp xếp",
+            narration=f"Hoàn tất! Toàn bộ mảng đã được sắp xếp tăng dần thành {_arr_text(sim)}.",
+            rate="-4%",
+            pause_before_ms=180,
+        )
+    )
+    return steps
+
+
+def _selection_sort_steps(arr: list[int], params: dict[str, Any]) -> list[AnimationStep]:
+    default_focus = {1, 2} if len(arr) >= 4 else {1}
+    focus_set = _sanitize_focus_steps(params.get("focus_steps")) or default_focus
+    fast_forward = bool(params.get("fast_forward", True))
+    max_focus = max(focus_set) if focus_set else 1
+
+    steps: list[AnimationStep] = [
+        AnimationStep(
+            step_index=0,
+            label="Giới thiệu Selection Sort",
+            narration=(
+                f"Với Selection Sort trên mảng {_arr_text(arr)}, ở mỗi lượt bạn sẽ quét đoạn chưa xếp để tìm đúng phần tử nhỏ nhất."
+            ),
+        )
+    ]
+
+    sim = list(arr)
+    for i in range(len(sim) - 1):
+        pass_num = i + 1
+        min_idx = i
+        for j in range(i + 1, len(sim)):
+            if sim[j] < sim[min_idx]:
+                min_idx = j
+        min_val = sim[min_idx]
+        swapped = min_idx != i
+        if swapped:
+            sim[i], sim[min_idx] = sim[min_idx], sim[i]
+
+        is_focus = pass_num in focus_set
+        is_ff = fast_forward and (not is_focus) and (pass_num > max_focus)
+        if is_focus:
+            if swapped:
+                text = (
+                    f"Lượt {pass_num} trọng tâm: quét từ vị trí {i} ta tìm thấy nhỏ nhất là {min_val} tại ô {min_idx}, rồi đổi chỗ nó về đầu đoạn chưa xếp."
+                )
+            else:
+                text = (
+                    f"Lượt {pass_num}: giá trị {min_val} ở vị trí {i} đã nhỏ nhất sẵn rồi, nên ta khóa ngay làm vùng đã sắp xếp."
+                )
+        elif is_ff:
+            text = (
+                f"Tua nhanh lượt {pass_num}: chọn {min_val} đưa về vị trí {i}."
+                if swapped
+                else f"Tua nhanh lượt {pass_num}: giữ nguyên {min_val} ở vị trí {i}."
+            )
+        else:
+            text = f"Lượt {pass_num}: đặt phần tử nhỏ nhất {min_val} vào vị trí {i}."
+
+        steps.append(
+            AnimationStep(
+                step_index=pass_num,
+                label=f"Lượt {pass_num} (min={min_val})",
+                narration=text,
+                rate="-6%" if is_focus else ("+8%" if is_ff else "+0%"),
+                pause_before_ms=240 if is_focus else 0,
+                is_focus=is_focus,
+                is_fast_forward=is_ff,
+            )
+        )
+
+    steps.append(
+        AnimationStep(
+            step_index=len(arr),
+            label="Kết thúc Selection Sort",
+            narration=f"Xong rồi! Selection Sort chỉ tốn tối đa n trừ 1 lần hoán đổi để thu được dãy {_arr_text(sim)}.",
+            rate="-4%",
+            pause_before_ms=180,
+        )
+    )
+    return steps
+
+
+def _bubble_sort_steps(arr: list[int], params: dict[str, Any]) -> list[AnimationStep]:
+    default_focus = {1, 2} if len(arr) >= 4 else {1}
+    focus_set = _sanitize_focus_steps(params.get("focus_steps")) or default_focus
+    fast_forward = bool(params.get("fast_forward", True))
+    max_focus = max(focus_set) if focus_set else 1
+
+    steps: list[AnimationStep] = [
+        AnimationStep(
+            step_index=0,
+            label="Giới thiệu Bubble Sort",
+            narration=(
+                f"Hãy quan sát Bubble Sort trên mảng {_arr_text(arr)}. Các cặp liền kề được so sánh để đẩy dần số lớn nhất nổi về cuối."
+            ),
+        )
+    ]
+
+    sim = list(arr)
+    n = len(sim)
+    step_k = 0
+    for p in range(n - 1):
+        step_k += 1
+        swaps = 0
+        for j in range(n - 1 - p):
+            if sim[j] > sim[j + 1]:
+                sim[j], sim[j + 1] = sim[j + 1], sim[j]
+                swaps += 1
+        locked_val = sim[n - 1 - p]
+        is_focus = step_k in focus_set
+        is_ff = fast_forward and (not is_focus) and (step_k > max_focus)
+
+        if swaps == 0:
+            text = f"Lượt {p + 1}: không còn cặp nào nghịch thứ tự, thuật toán dừng sớm ngay tại đây."
+        elif is_focus:
+            text = (
+                f"Ở lượt {p + 1}, ta duyệt cặp kề nhau với {swaps} lần hoán đổi, đẩy số lớn nhất là {locked_val} về đúng vị trí cuối."
+            )
+        elif is_ff:
+            text = f"Tua nhanh lượt {p + 1}: nổi tiếp phần tử {locked_val} về cuối đoạn."
+        else:
+            text = f"Lượt {p + 1}: cố định xong {locked_val} ở cuối đoạn."
+
+        steps.append(
+            AnimationStep(
+                step_index=step_k,
+                label=f"Lượt {p + 1}",
+                narration=text,
+                rate="-6%" if is_focus else ("+8%" if is_ff else "+0%"),
+                pause_before_ms=220 if is_focus else 0,
+                is_focus=is_focus,
+                is_fast_forward=is_ff,
+            )
+        )
+        if swaps == 0:
+            break
+
+    steps.append(
+        AnimationStep(
+            step_index=step_k + 1,
+            label="Hoàn tất Bubble Sort",
+            narration=f"Hoàn tất! Mảng kết quả là {_arr_text(sim)}.",
+            rate="-4%",
+            pause_before_ms=160,
+        )
+    )
+    return steps
+
+
+def _merge_sort_steps(arr: list[int], params: dict[str, Any]) -> list[AnimationStep]:
+    fast_forward = bool(params.get("fast_forward", True))
+    n = len(arr)
+    mid = n // 2
+    left_vals = sorted(arr[:mid])
+    right_vals = sorted(arr[mid:])
+
+    steps: list[AnimationStep] = [
+        AnimationStep(
+            step_index=0,
+            label="Giới thiệu Merge Sort",
+            narration=f"Mình cùng xem Merge Sort áp dụng Chia để trị cho mảng {n} phần tử: {_arr_text(arr)}.",
+        ),
+        AnimationStep(
+            step_index=1,
+            label="Giai đoạn chia đệ quy",
+            narration="Đầu tiên, ta chia đôi mảng liên tiếp qua từng tầng cho đến khi mỗi mảnh chỉ còn 1 phần tử.",
+            rate="-4%",
+        ),
+        AnimationStep(
+            step_index=2,
+            label="Trộn từ dưới lên",
+            narration="Tiếp theo, trộn từng cặp mảnh nhỏ từ dưới lên để tạo thành nửa trái và nửa phải đã sắp xếp.",
+            rate="-4%",
+        ),
+        AnimationStep(
+            step_index=3,
+            label="Chuẩn bị trộn 2 con trỏ",
+            narration=(
+                f"Đây là bước then chốt: hai con trỏ i và j đứng ở đầu nửa trái {_arr_text(left_vals)} "
+                f"và nửa phải {_arr_text(right_vals)} để chọn số nhỏ hơn đưa xuống mảng kết quả."
+            ),
+            rate="-6%",
+            pause_before_ms=260,
+            is_focus=True,
+        ),
+    ]
+
+    i, j, k = 0, 0, 0
+    while i < len(left_vals) and j < len(right_vals):
+        lv, rv = left_vals[i], right_vals[j]
+        is_focus = k in (0, 1)
+        is_ff = fast_forward and not is_focus
+        if lv <= rv:
+            chosen = lv
+            cmp_phrase = f"{lv} nhỏ hơn hoặc bằng {rv}"
+            i += 1
+        else:
+            chosen = rv
+            cmp_phrase = f"{rv} nhỏ hơn {lv}"
+            j += 1
+
+        if is_focus:
+            text = f"So sánh hai đầu: vì {cmp_phrase}, nên ta chọn {chosen} đặt xuống ô kết quả."
+        elif is_ff:
+            text = f"Tua nhanh: chọn tiếp {chosen}."
+        else:
+            text = f"So sánh và chọn {chosen}."
+        steps.append(
+            AnimationStep(
+                step_index=4 + k,
+                label=f"Trộn phần tử {k + 1}",
+                narration=text,
+                rate="-6%" if is_focus else ("+8%" if is_ff else "+0%"),
+                pause_before_ms=200 if is_focus else 0,
+                is_focus=is_focus,
+                is_fast_forward=is_ff,
+            )
+        )
+        k += 1
+
+    while i < len(left_vals):
+        lv = left_vals[i]
+        steps.append(
+            AnimationStep(
+                step_index=4 + k,
+                label=f"Chép phần còn lại bên trái ({lv})",
+                narration=f"Nửa phải đã hết, chép tiếp {lv} từ nửa trái xuống kết quả.",
+                rate="+6%" if fast_forward else "+0%",
+                is_fast_forward=fast_forward,
+            )
+        )
+        i += 1
+        k += 1
+
+    while j < len(right_vals):
+        rv = right_vals[j]
+        steps.append(
+            AnimationStep(
+                step_index=4 + k,
+                label=f"Chép phần còn lại bên phải ({rv})",
+                narration=f"Nửa trái đã hết, chép tiếp {rv} từ nửa phải xuống kết quả.",
+                rate="+6%" if fast_forward else "+0%",
+                is_fast_forward=fast_forward,
+            )
+        )
+        j += 1
+        k += 1
+
+    steps.append(
+        AnimationStep(
+            step_index=4 + n,
+            label="Hoàn tất Merge Sort",
+            narration=f"Hoàn tất! Merge Sort luôn giữ độ phức tạp O n log n, mảng kết quả là {_arr_text(sorted(arr))}.",
+            rate="-4%",
+            pause_before_ms=180,
+        )
+    )
+    return steps
+
+
+def _quicksort_steps(arr: list[int], params: dict[str, Any]) -> list[AnimationStep]:
+    focus_set = _sanitize_focus_steps(params.get("focus_steps")) or {1}
+    fast_forward = bool(params.get("fast_forward", True))
+    max_focus = max(focus_set) if focus_set else 1
+
+    steps: list[AnimationStep] = [
+        AnimationStep(
+            step_index=0,
+            label="Giới thiệu QuickSort Lomuto",
+            narration=(
+                f"Hãy xem QuickSort theo phân hoạch Lomuto trên mảng {_arr_text(arr)}. "
+                f"Ở mỗi đoạn, phần tử cuối cùng được chọn làm chốt pivot."
+            ),
+        )
+    ]
+
+    sim = list(arr)
+    step_k = 0
+
+    def trace(lo: int, hi: int) -> None:
+        nonlocal step_k
+        if lo >= hi:
+            return
+        step_k += 1
+        cur_step = step_k
+        pivot_val = sim[hi]
+        i = lo - 1
+        for j in range(lo, hi):
+            if sim[j] <= pivot_val:
+                i += 1
+                sim[i], sim[j] = sim[j], sim[i]
+        p_idx = i + 1
+        sim[p_idx], sim[hi] = sim[hi], sim[p_idx]
+
+        is_focus = cur_step in focus_set
+        is_ff = fast_forward and (not is_focus) and (cur_step > max_focus)
+        if is_focus:
+            text = (
+                f"Phân hoạch trọng tâm đoạn từ {lo} đến {hi}: chọn chốt pivot là {pivot_val}. "
+                f"Các số nhỏ hơn hoặc bằng {pivot_val} được dồn sang trái, đưa {pivot_val} về đúng vị trí {p_idx}."
+            )
+        elif is_ff:
+            text = f"Tua nhanh phân hoạch đoạn {lo} đến {hi}: đặt pivot {pivot_val} vào vị trí {p_idx}."
+        else:
+            text = f"Phân hoạch đoạn {lo} đến {hi}: pivot {pivot_val} đứng vào vị trí {p_idx}."
+
+        steps.append(
+            AnimationStep(
+                step_index=cur_step,
+                label=f"Phân hoạch [{lo}..{hi}] (pivot={pivot_val})",
+                narration=text,
+                rate="-6%" if is_focus else ("+8%" if is_ff else "+0%"),
+                pause_before_ms=260 if is_focus else 0,
+                is_focus=is_focus,
+                is_fast_forward=is_ff,
+            )
+        )
+        trace(lo, p_idx - 1)
+        trace(p_idx + 1, hi)
+
+    trace(0, len(sim) - 1)
+    steps.append(
+        AnimationStep(
+            step_index=step_k + 1,
+            label="Hoàn tất QuickSort",
+            narration=f"Hoàn tất! Mảng đã được sắp xếp thành {_arr_text(sim)}.",
+            rate="-4%",
+            pause_before_ms=180,
+        )
+    )
+    return steps
+
+
+_DEFAULT_ARRAYS = {
+    "insertion_sort": [23, 78, 45, 8, 32, 56],
+    "straight_insertion_sort": [23, 78, 45, 8, 32, 56],
+    "merge_sort": [38, 27, 43, 3, 9, 82],
+    "selection_sort": [29, 10, 14, 37, 13, 8],
+    "bubble_sort": [52, 18, 41, 9, 33, 24],
+    "quicksort": [38, 12, 45, 7, 29, 21],
+    "quick_sort": [38, 12, 45, 7, 29, 21],
+}
+
+
+def build_template_step_plan(
+    template_name: str | None,
+    params: dict[str, Any] | None = None,
+) -> list[AnimationStep] | None:
+    """Trả về danh sách bước khớp 1-1 với hoạt họa của template để đồng bộ lời và hình."""
+    key = (template_name or "").strip().lower()
+    if key not in _DEFAULT_ARRAYS:
+        return None
+    clean_params = dict(params or {})
+    arr = _sanitize_int_array(clean_params.get("array"), default=_DEFAULT_ARRAYS[key])
+    if key in ("insertion_sort", "straight_insertion_sort"):
+        return _insertion_sort_steps(arr, clean_params)
+    if key == "selection_sort":
+        return _selection_sort_steps(arr, clean_params)
+    if key == "bubble_sort":
+        return _bubble_sort_steps(arr, clean_params)
+    if key == "merge_sort":
+        return _merge_sort_steps(arr, clean_params)
+    if key in ("quicksort", "quick_sort"):
+        return _quicksort_steps(arr, clean_params)
+    return None
+
+
+async def _probe_duration(path: str, fallback: float) -> float:
+    if not shutil.which("ffprobe"):
+        return fallback
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+            path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await proc.communicate()
+        if proc.returncode == 0 and stdout.strip():
+            val = float(stdout.decode().strip())
+            if val > 0:
+                return round(val, 3)
+    except Exception:
+        pass
+    return fallback
+
+
+async def _pad_step_to_wav(
+    raw_audio_path: str,
+    out_wav_path: str,
+    pause_before_ms: int,
+    tail_pad_sec: float = 0.14,
+) -> float | None:
+    if not shutil.which("ffmpeg"):
+        return None
+    filters: list[str] = ["aresample=24000", "aformat=channel_layouts=mono"]
+    if pause_before_ms > 0:
+        filters.append(f"adelay={pause_before_ms}:all=1")
+    if tail_pad_sec > 0:
+        filters.append(f"apad=pad_dur={tail_pad_sec:.3f}")
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg",
+        "-y",
+        "-i",
+        raw_audio_path,
+        "-af",
+        ",".join(filters),
+        "-c:a",
+        "pcm_s16le",
+        out_wav_path,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    await proc.communicate()
+    if proc.returncode != 0 or not os.path.exists(out_wav_path):
+        return None
+    return await _probe_duration(out_wav_path, 0.0)
+
+
+async def synthesize_step_synced_audio(
+    *,
+    tts_client: Any,
+    steps: list[AnimationStep],
+    work_dir: str,
+    output_audio_path: str,
+    voice: str = "vi-VN-HoaiMyNeural",
+) -> StepSyncAudioResult:
+    """
+    Sinh giọng đọc riêng cho từng bước, chèn khoảng lặng nhấn ý, ghép thành 1 file
+    âm thanh thống nhất và trả về `step_durations_seconds` để Manim khớp 1-1.
+    """
+    os.makedirs(work_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(output_audio_path)), exist_ok=True)
+
+    use_cue_tts = inspect.iscoroutinefunction(
+        getattr(type(tts_client), "synthesize_with_cues", None)
+    ) or inspect.iscoroutinefunction(getattr(tts_client, "synthesize_with_cues", None))
+    tts_sig_src = tts_client.synthesize_with_cues if use_cue_tts else tts_client.synthesize
+    supports_rate = "rate" in inspect.signature(tts_sig_src).parameters
+
+    step_durations: list[float] = []
+    step_timings: list[dict[str, Any]] = []
+    all_cues: list[SubtitleCue] = []
+    padded_wavs: list[str] = []
+    raw_files: list[str] = []
+    offset_ms = 0
+    tts_fallback_used = False
+    tts_fallback_reason: str | None = None
+    tts_fallback_provider: str | None = None
+
+    for step in steps:
+        raw_step_path = os.path.join(work_dir, f"raw_step_{step.step_index:02d}.mp3")
+        wav_step_path = os.path.join(work_dir, f"pad_step_{step.step_index:02d}.wav")
+        text = normalize_for_tts(step.narration) or step.narration
+
+        if use_cue_tts:
+            kwargs: dict[str, Any] = {"text": text, "output_path": raw_step_path, "voice": voice}
+            if supports_rate:
+                kwargs["rate"] = step.rate
+            tts_res = await tts_client.synthesize_with_cues(**kwargs)
+            raw_dur = float(tts_res.duration_seconds)
+            raw_cues = list(tts_res.cues)
+            if getattr(tts_res, "fallback_used", False):
+                tts_fallback_used = True
+                tts_fallback_provider = str(getattr(tts_res, "provider", "fallback") or "fallback").upper()
+                tts_fallback_reason = getattr(tts_res, "fallback_reason", None) or tts_fallback_reason
+        else:
+            kwargs = {"text": text, "output_path": raw_step_path, "voice": voice}
+            if supports_rate:
+                kwargs["rate"] = step.rate
+            raw_dur = float(await tts_client.synthesize(**kwargs))
+            raw_cues = []
+
+        if not os.path.exists(raw_step_path):
+            with open(raw_step_path, "wb") as f:
+                f.write(b"")
+        raw_files.append(raw_step_path)
+
+        tail_pad_sec = 0.16 if step.is_focus else 0.12
+        padded_dur = await _pad_step_to_wav(
+            raw_step_path, wav_step_path, step.pause_before_ms, tail_pad_sec=tail_pad_sec
+        )
+        if padded_dur and padded_dur > 0:
+            step_dur_sec = round(padded_dur, 3)
+            padded_wavs.append(wav_step_path)
+        else:
+            step_dur_sec = round(max(0.6, raw_dur + step.pause_before_ms / 1000.0 + tail_pad_sec), 3)
+
+        step_ms = max(400, round(step_dur_sec * 1000))
+        step_durations.append(step_dur_sec)
+
+        if not raw_cues:
+            raw_cues = build_proportional_cues(text, max(300, round(raw_dur * 1000)))
+        speech_start_ms = offset_ms + step.pause_before_ms
+        step_end_ms = offset_ms + step_ms
+        for c in raw_cues:
+            c_start = min(step_end_ms - 50, speech_start_ms + max(0, c.start_ms))
+            c_end = min(step_end_ms, max(c_start + 50, speech_start_ms + c.end_ms))
+            all_cues.append(SubtitleCue(start_ms=c_start, end_ms=c_end, text=c.text))
+
+        step_timings.append(
+            {
+                "step_index": step.step_index,
+                "label": step.label,
+                "start_ms": offset_ms,
+                "end_ms": step_end_ms,
+                "duration_ms": step_ms,
+                "rate": step.rate,
+                "is_focus": step.is_focus,
+                "is_fast_forward": step.is_fast_forward,
+            }
+        )
+        offset_ms = step_end_ms
+
+    # Ghép các đoạn âm thanh theo từng bước thành 1 file thống nhất
+    concat_ok = False
+    if padded_wavs and len(padded_wavs) == len(steps) and shutil.which("ffmpeg"):
+        concat_list = os.path.join(work_dir, "step_audio_concat.txt")
+        with open(concat_list, "w", encoding="utf-8") as f:
+            for wp in padded_wavs:
+                safe_p = wp.replace("\\", "/")
+                f.write(f"file '{safe_p}'\n")
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            concat_list,
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            output_audio_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        await proc.communicate()
+        concat_ok = proc.returncode == 0 and os.path.exists(output_audio_path)
+
+    if not concat_ok:
+        with open(output_audio_path, "wb") as out_f:
+            for rf in raw_files:
+                if os.path.exists(rf):
+                    with open(rf, "rb") as src_f:
+                        out_f.write(src_f.read())
+
+    total_duration = round(sum(step_durations), 3)
+    if concat_ok:
+        probed_total = await _probe_duration(output_audio_path, total_duration)
+        if probed_total > 0:
+            total_duration = probed_total
+
+    # Kiểm tra độ lệch nghe–nhìn bằng code: chênh lệch giữa tổng audio bước và tổng step_durations
+    max_av_drift_ms = abs(round((total_duration - sum(step_durations)) * 1000))
+    combined_narration = " ".join(s.narration for s in steps)
+
+    logger.info(
+        "manim_step_sync.synthesized",
+        step_count=len(steps),
+        total_duration=total_duration,
+        max_av_drift_ms=max_av_drift_ms,
+    )
+    return StepSyncAudioResult(
+        audio_path=output_audio_path,
+        total_duration_seconds=total_duration,
+        cues=all_cues,
+        step_durations_seconds=step_durations,
+        step_timings=step_timings,
+        max_av_drift_ms=max_av_drift_ms,
+        combined_narration=combined_narration,
+        tts_fallback_used=tts_fallback_used,
+        tts_fallback_reason=tts_fallback_reason,
+        tts_fallback_provider=tts_fallback_provider,
+    )

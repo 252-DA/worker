@@ -18,7 +18,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from document_chunk.application.services.structured_output import generate_structured_payload
 from document_chunk.domain.exceptions import ProcessingError
@@ -109,11 +109,62 @@ def _strip_markdown(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+class _GeneratedCheckpoint(BaseModel):
+    question: str
+    options: list[str]
+    correct_index: int = 0
+    explanation: str = ""
+
+    @field_validator("question")
+    @classmethod
+    def _clean_question(cls, value: str) -> str:
+        q = _strip_markdown(value)
+        if not q:
+            raise ValueError("checkpoint question must not be empty")
+        return q[:300]
+
+    @field_validator("options")
+    @classmethod
+    def _clean_options(cls, values: list[str]) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+        for raw in values:
+            item = _strip_markdown(str(raw or ""))[:200]
+            if item and item not in seen:
+                seen.add(item)
+                out.append(item)
+        if len(out) < 2:
+            raise ValueError("checkpoint must have at least 2 distinct options")
+        return out[:4]
+
+    @field_validator("explanation")
+    @classmethod
+    def _clean_explanation(cls, value: str) -> str:
+        return _strip_markdown(value)[:400]
+
+    @model_validator(mode="after")
+    def _validate_correct_index(self) -> "_GeneratedCheckpoint":
+        if not (0 <= self.correct_index < len(self.options)):
+            raise ValueError("checkpoint correct_index out of range")
+        return self
+
+
 class _GeneratedScene(BaseModel):
     title: str
     slide_page: int = Field(ge=1)
     bullets: list[str] = Field(default_factory=list, max_length=6)
     narration: str
+    checkpoint: _GeneratedCheckpoint | None = None
+
+    @field_validator("checkpoint", mode="before")
+    @classmethod
+    def _coerce_checkpoint(cls, value: Any) -> _GeneratedCheckpoint | None:
+        if value is None or not isinstance(value, dict):
+            return None
+        try:
+            return _GeneratedCheckpoint.model_validate(value)
+        except Exception:
+            return None
 
     @field_validator("title")
     @classmethod
@@ -465,6 +516,7 @@ class GenerateVideoScriptUseCase:
             )
 
         ordered_scenes = [ordered_entries[i] for i in sorted(ordered_entries)]
+        _enforce_checkpoint_placement(ordered_scenes)
         script_obj: dict[str, Any] = {
             "voice": request.voice or DEFAULT_VOICE,
             "source_document_id": request.document_id,
@@ -608,6 +660,28 @@ class GenerateVideoScriptUseCase:
             )
 
 
+def _enforce_checkpoint_placement(ordered_scenes: list[dict[str, Any]]) -> None:
+    """Giữ tối đa 2 checkpoint ở các cảnh giữa bài; không đặt ở cảnh đầu/cuối khi có >= 3 cảnh."""
+    n = len(ordered_scenes)
+    if n <= 1:
+        for sc in ordered_scenes:
+            sc.pop("checkpoint", None)
+        return
+    if n == 2:
+        ordered_scenes[1].pop("checkpoint", None)
+        return
+
+    ordered_scenes[0].pop("checkpoint", None)
+    ordered_scenes[-1].pop("checkpoint", None)
+    kept = 0
+    for sc in ordered_scenes[1:-1]:
+        if "checkpoint" in sc:
+            if kept < 2:
+                kept += 1
+            else:
+                sc.pop("checkpoint", None)
+
+
 def _scene_to_dict(
     *,
     scene: _GeneratedScene,
@@ -621,7 +695,7 @@ def _scene_to_dict(
 ) -> dict[str, Any]:
     word_count = len(scene.narration.split())
     estimated_sec = max(12, round(word_count / 2.6))
-    return {
+    result: dict[str, Any] = {
         "title": scene.title,
         "slide_page": slide_page,
         "bullets": list(scene.bullets),
@@ -636,3 +710,13 @@ def _scene_to_dict(
             "source_chunk_ids": list(source_chunk_ids[:20]),
         },
     }
+    if scene.checkpoint is not None:
+        cp_dict: dict[str, Any] = {
+            "question": scene.checkpoint.question,
+            "options": list(scene.checkpoint.options),
+            "correct_index": int(scene.checkpoint.correct_index),
+        }
+        if scene.checkpoint.explanation:
+            cp_dict["explanation"] = scene.checkpoint.explanation
+        result["checkpoint"] = cp_dict
+    return result
