@@ -13,6 +13,8 @@ from worker.services.manim_generator import (
     _sanitize_focus_steps,
     _sanitize_int_array,
     pick_insertion_focus_passes,
+    sanitize_mapreduce_lines,
+    sanitize_reservoir_params,
 )
 from worker.services.micro_content_subtitles import (
     SubtitleCue,
@@ -457,6 +459,114 @@ def _quicksort_steps(arr: list[int], params: dict[str, Any]) -> list[AnimationSt
     return steps
 
 
+def _reservoir_sampling_steps(params: dict[str, Any]) -> list[AnimationStep]:
+    k, stream_items, _ = sanitize_reservoir_params(params)
+    next_lbl = stream_items[k]
+    fast_forward = bool(params.get("fast_forward", True))
+    return [
+        AnimationStep(
+            step_index=0,
+            label="Giới thiệu luồng & hộp mẫu",
+            narration=(
+                f"Mỗi giây có rất nhiều dữ liệu chạy qua, nhưng bộ nhớ của mình chỉ giữ đúng {k} ô. "
+                f"Làm sao để {k} phần tử giữ lại là mẫu công bằng của cả luồng?"
+            ),
+            rate="+0%",
+        ),
+        AnimationStep(
+            step_index=1,
+            label=f"Lấp đầy {k} phần tử đầu",
+            narration=f"Với Reservoir Sampling, {k} phần tử đầu tiên khi mới chạy vào luồng mình giữ hết vào {k} ô.",
+            rate="+0%",
+        ),
+        AnimationStep(
+            step_index=2,
+            label=f"Phần tử {k + 1} & xác suất {k}/{k + 1}",
+            narration=(
+                f"Chú ý bước trọng tâm: phần tử {next_lbl} là phần tử thứ {k + 1} vừa tới. "
+                f"Ta giữ nó với xác suất {k} phần {k + 1}, và nếu giữ thì thay ngẫu nhiên một ô trong hộp."
+            ),
+            rate="-6%",
+            pause_before_ms=260,
+            is_focus=True,
+        ),
+        AnimationStep(
+            step_index=3,
+            label="Tua nhanh n = 100, 1000",
+            narration=(
+                f"Khi n tăng nhanh lên 100 rồi 1000, xác suất {k} trên n thu nhỏ dần khiến phần tử mới càng về sau càng khó vào hộp hơn, nhưng không bao giờ bằng 0."
+            ),
+            rate="+8%" if fast_forward else "+0%",
+            is_fast_forward=fast_forward,
+        ),
+        AnimationStep(
+            step_index=4,
+            label="Chứng minh s/n × n/(n+1)",
+            narration=(
+                f"Theo dõi một phần tử cũ trong hộp: xác suất đang có mặt là {k} phần n, "
+                f"nhân với xác suất sống sót qua lượt n cộng 1 là n trên n cộng 1, đúng bằng {k} trên n cộng 1."
+            ),
+            rate="-6%",
+            pause_before_ms=240,
+            is_focus=True,
+        ),
+        AnimationStep(
+            step_index=5,
+            label="Chốt ý công bằng",
+            narration=f"Nhờ vậy, mọi phần tử trong luồng đều có cơ hội như nhau đúng bằng {k} trên n.",
+            rate="-4%",
+            pause_before_ms=160,
+        ),
+    ]
+
+
+def _mapreduce_flow_steps(params: dict[str, Any]) -> list[AnimationStep]:
+    lines = sanitize_mapreduce_lines(params)
+    counts: dict[str, int] = {}
+    for ln in lines:
+        for w in ln.split():
+            counts[w] = counts.get(w, 0) + 1
+    hot_word, hot_cnt = max(counts.items(), key=lambda kv: (kv[1], kv[0])) if counts else ("spark", 2)
+    return [
+        AnimationStep(
+            step_index=0,
+            label="1. Input Splits",
+            narration=f"Mình bắt đầu với {len(lines)} mảnh dữ liệu đầu vào cần đếm tần suất từng từ.",
+            rate="+0%",
+        ),
+        AnimationStep(
+            step_index=1,
+            label="2. Giai đoạn Map",
+            narration="Ở bước Map, mỗi dòng được tách thành từng cặp từ và số 1 để đánh dấu một lần xuất hiện.",
+            rate="+0%",
+        ),
+        AnimationStep(
+            step_index=2,
+            label="3. Giai đoạn Shuffle",
+            narration=(
+                f"Chú ý bước trọng tâm Shuffle: toàn bộ các cặp có cùng khóa như từ {hot_word} "
+                f"được gom chung về một nhóm trước khi tính tổng."
+            ),
+            rate="-6%",
+            pause_before_ms=260,
+            is_focus=True,
+        ),
+        AnimationStep(
+            step_index=3,
+            label="4. Giai đoạn Reduce",
+            narration=f"Sang bước Reduce, mỗi nhóm chỉ việc cộng dồn danh sách số 1 để ra kết quả cuối, ví dụ {hot_word} xuất hiện {hot_cnt} lần.",
+            rate="+0%",
+        ),
+        AnimationStep(
+            step_index=4,
+            label="Hoàn tất MapReduce",
+            narration="Tóm lại, dòng dữ liệu đi tuần tự qua Input, Map tách cặp, Shuffle gom cùng khóa và Reduce cộng tổng.",
+            rate="-4%",
+            pause_before_ms=160,
+        ),
+    ]
+
+
 _DEFAULT_ARRAYS = {
     "insertion_sort": [23, 78, 45, 8, 32, 56],
     "straight_insertion_sort": [23, 78, 45, 8, 32, 56],
@@ -474,9 +584,13 @@ def build_template_step_plan(
 ) -> list[AnimationStep] | None:
     """Trả về danh sách bước khớp 1-1 với hoạt họa của template để đồng bộ lời và hình."""
     key = (template_name or "").strip().lower()
+    clean_params = dict(params or {})
+    if key in ("reservoir_sampling", "stream_sampling"):
+        return _reservoir_sampling_steps(clean_params)
+    if key in ("mapreduce_flow", "mapreduce"):
+        return _mapreduce_flow_steps(clean_params)
     if key not in _DEFAULT_ARRAYS:
         return None
-    clean_params = dict(params or {})
     arr = _sanitize_int_array(clean_params.get("array"), default=_DEFAULT_ARRAYS[key])
     if key in ("insertion_sort", "straight_insertion_sort"):
         return _insertion_sort_steps(arr, clean_params)

@@ -14,6 +14,7 @@ from typing import Any
 
 from worker.prompts._common import SOURCE_LANGUAGE, Prompt, excerpts, json_system
 from worker.prompts.curriculum_quiz import _KINDS
+from worker.services.manim_generator import format_template_catalog_for_prompt
 
 
 def outline_suggestion(
@@ -146,34 +147,40 @@ def video_script_generation(
         "YÊU CẦU KỊCH BẢN (thời lượng mục tiêu 1,5–4 phút):\n"
         f"1. Tạo từ **{min_scenes} đến {max_scenes} cảnh** (`scenes`), co gọn tự nhiên theo đúng lượng kiến thức "
         "có trên slide (KHÔNG cố kéo dài nếu ít ý và KHÔNG lặp lại nội dung cảnh trước).\n"
-        "2. CẤU TRÚC MẠCH DẪN CÂU HỎI SƯ PHẠM:\n"
-        "   - Cảnh mở đầu đặt 1–2 câu hỏi trọng tâm dẫn dắt vấn đề bài học (bỏ qua thông tin hành chính ở trang bìa như tên giảng viên/lab nếu có).\n"
-        "   - Các cảnh tiếp theo lần lượt giải đáp từng phần theo mạch logic rõ ràng.\n"
-        "   - Cảnh cuối đúc kết câu trả lời trọng tâm và kết nối tự nhiên sang phần kiểm tra hiểu bài.\n"
+        "2. CẤU TRÚC MẠCH DẪN CÂU HỎI SƯ PHẠM & VAI TRÒ CẢNH (`role`):\n"
+        "   - Gắn cho mỗi cảnh một `role` hợp lệ trong (`hook`, `predict`, `reveal`, `explain`, `recap`):\n"
+        "     * `hook` (cảnh đầu): Đặt tình huống thực tế hoặc câu hỏi gợi tò mò dẫn dắt vấn đề bài học (bỏ qua thông tin hành chính ở trang bìa).\n"
+        "     * `predict` (cảnh giữa cần suy đoán): Dẫn dắt người học tự dự đoán trước đáp án/bước tiếp theo và gắn `checkpoint` tương ứng.\n"
+        "     * `reveal` (cảnh minh họa quá trình/dòng dữ liệu): Cho thấy bước biến đổi cốt lõi (chọn `manim_template` nếu khớp danh sách mẫu bên dưới).\n"
+        "     * `explain`: Giải thích ngắn gọn vì sao kết quả đúng/công thức hoạt động.\n"
+        "     * `recap` (cảnh cuối): Đúc kết 1 thông điệp/công thức cốt lõi và kết nối tự nhiên sang phần kiểm tra hiểu bài.\n"
         "3. Mỗi cảnh gồm:\n"
         f"   - `slide_page`: số nguyên trang slide mà cảnh giảng (BẮT BUỘC trong [{page_from}, {page_to}]).\n"
+        "   - `role`: một trong `hook`, `predict`, `reveal`, `explain`, `recap`.\n"
         "   - `title`: tiêu đề ngắn cho màn hình cảnh (<= 80 ký tự).\n"
-        "   - `bullets`: từ 1 đến 4 gạch đầu dòng súc tích hiển thị trên slide (giữ thuật ngữ chuyên ngành/tên riêng).\n"
-        f"   - `narration`: lời giảng đọc tự nhiên bằng tiếng Việt, độ dài **BẮT BUỘC {min_words} đến {max_words} từ mỗi cảnh**, "
+        "   - `bullets`: từ 1 đến 4 từ khóa/gạch đầu dòng thật súc tích hiển thị trên slide (<= 10 từ mỗi dòng, KHÔNG nhét đoạn văn lên slide; phần diễn giải chi tiết để `narration` đảm nhiệm; giữ thuật ngữ chuyên ngành).\n"
+        f"   - `narration`: lời giảng xưng 'mình' và 'bạn' gần gũi, câu ngắn rõ ràng, có thể chèn câu hỏi tu từ, độ dài **BẮT BUỘC {min_words} đến {max_words} từ mỗi cảnh**, "
         "không chứa Markdown (`**`, `` ` ``, `#`), không emoji, không URL.\n"
+        "   - `manim_template`: CHỈ điền tên mẫu nếu cảnh minh họa đúng thuật toán/dòng dữ liệu trong danh sách mẫu sau; các cảnh lý thuyết/khái niệm đặt `null` để giữ slide gốc:\n"
+        f"{format_template_catalog_for_prompt()}\n"
         "4. QUY TẮC NGÔN NGỮ:\n"
-        "   - Giảng hoàn toàn bằng tiếng Việt tự nhiên.\n"
+        "   - Giảng hoàn toàn bằng tiếng Việt tự nhiên theo văn phong trò chuyện (xưng 'mình' – 'bạn').\n"
         "   - Giữ nguyên tên riêng và thuật ngữ kỹ thuật phổ biến (ví dụ: Spark, RDD, SparkContext, JVM, HDFS, API, SQL).\n"
         "   - Dịch sang tiếng Việt các từ tiếng Anh thông thường (ví dụ: abstraction → lớp trừu tượng, collection → tập hợp).\n"
         "5. QUY TẮC BÁM NGUỒN (CHÍNH SÁCH B):\n"
-        "   - ĐƯỢC PHÉP diễn giải sư phạm ngắn gọn, đặt câu hỏi dẫn dắt và câu chuyển ý mượt.\n"
+        "   - ĐƯỢC PHÉP diễn giải sư phạm ngắn gọn, xưng 'mình'/'bạn', đặt câu hỏi dẫn dắt và câu chuyển ý mượt.\n"
         "   - CẤM TUYỆT ĐỐI tự thêm: (a) số liệu, mốc thời gian, phần trăm, phiên bản; "
         "(b) tên riêng, thư viện, API, lệnh mới không có trong slide; "
         "(c) khẳng định sự thật/kiến thức mới ngoài slide; "
         "(d) cụm từ tham chiếu ngoài bài như 'trong bài trước', 'ở phần sau', 'video tiếp theo'.\n"
         "6. ĐIỂM DỪNG DỰ ĐOÁN GIỮA VIDEO (`checkpoint` - không tính điểm):\n"
-        "   - Chọn **1 đến 2 cảnh ở giữa bài** (KHÔNG đặt ở cảnh đầu tiên mở bài hoặc cảnh tổng kết cuối bài khi có từ 3 cảnh trở lên) "
+        "   - Chọn **1 đến 2 cảnh ở giữa bài** (ưu tiên cảnh có `role` là `predict`; KHÔNG đặt ở cảnh đầu tiên mở bài hoặc cảnh tổng kết cuối bài khi có từ 3 cảnh trở lên) "
         "để gắn trường `checkpoint` nhằm giúp người học tự dự đoán trước khi xem tiếp.\n"
         "   - Các cảnh khác đặt `\"checkpoint\": null`.\n"
         "   - Cấu trúc `checkpoint`: `{\"question\":\"...\",\"options\":[\"...\",\"...\",\"...\"],\"correct_index\":0,\"explanation\":\"...\"}` "
         "(3–4 phương án ngắn gọn rõ nghĩa, `correct_index` là chỉ số 0-based đúng nhất, `explanation` 1–2 câu giải thích bám sát slide, không thêm kiến thức/số liệu ngoài slide).\n\n"
         "Trả về ĐÚNG JSON:\n"
-        '{"scenes":[{"title":"...","slide_page":1,"bullets":["..."],"narration":"...","checkpoint":null}]}'
+        '{"scenes":[{"role":"hook","title":"...","slide_page":1,"bullets":["..."],"narration":"...","manim_template":null,"checkpoint":null}]}'
     )
     return Prompt(
         name="micro_video_script_generation",
@@ -256,9 +263,9 @@ def video_script_regeneration(
         "- Tối đa 4 gạch đầu dòng trong `bullets`.\n"
         f"- `narration` tiếng Việt tự nhiên từ **{min_words} đến {max_words} từ**, không Markdown, không URL.\n"
         "- Loại bỏ toàn bộ số liệu/tên riêng/khẳng định ngoài slide và không nhắc 'bài trước'/'bài sau'.\n"
-        "- Nếu cảnh có `checkpoint`, hãy sửa lại cho bám sát slide hoặc đặt `null`.\n\n"
+        "- Nếu cảnh có `role`, `manim_template` hoặc `checkpoint`, giữ nguyên hoặc chỉnh lại cho bám sát slide (đặt `null` nếu không dùng).\n\n"
         "Trả về ĐÚNG JSON cho 1 cảnh:\n"
-        '{"title":"...","slide_page":1,"bullets":["..."],"narration":"...","checkpoint":null}'
+        '{"role":"explain","title":"...","slide_page":1,"bullets":["..."],"narration":"...","manim_template":null,"checkpoint":null}'
     )
     return Prompt(
         name="micro_video_script_regeneration",

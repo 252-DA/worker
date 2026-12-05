@@ -17,6 +17,8 @@ from worker.services.manim_generator import (
     _sanitize_focus_steps,
     _sanitize_int_array,
     pick_insertion_focus_passes,
+    sanitize_mapreduce_lines,
+    sanitize_reservoir_params,
 )
 
 logger = get_logger(__name__)
@@ -137,11 +139,45 @@ def build_template_checkpoint(
     template_name: str | None,
     params: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Sinh câu hỏi dự đoán chính xác 100% theo trạng thái mảng cho 5 mẫu thuật toán."""
+    """Sinh câu hỏi dự đoán chính xác 100% theo trạng thái dữ liệu cho 7 mẫu thuật toán/luồng."""
     key = str(template_name or "").strip().lower()
+    clean_params = params if isinstance(params, dict) else {}
+
+    if key in ("reservoir_sampling", "stream_sampling"):
+        k, stream_items, _ = sanitize_reservoir_params(clean_params)
+        next_lbl = stream_items[k]
+        opts = [f"1/{k + 1}", "1/2", f"{k}/{k + 1}", f"1/{k}"]
+        return {
+            "question": f"Khi phần tử {next_lbl} (thứ {k + 1} trong luồng) đi tới hộp mẫu kích thước {k}, xác suất giữ lại phần tử này là bao nhiêu để mẫu vẫn công bằng?",
+            "options": opts,
+            "correct_index": 2,
+            "explanation": f"Để mọi phần tử trong n = {k + 1} phần tử đều có xác suất nằm trong hộp bằng {k}/{k + 1}, ta giữ phần tử thứ {k + 1} với xác suất {k}/{k + 1} rồi thay thế ngẫu nhiên 1 ô trong hộp.",
+        }
+
+    if key in ("mapreduce_flow", "mapreduce"):
+        lines = sanitize_mapreduce_lines(clean_params)
+        counts: dict[str, int] = {}
+        for ln in lines:
+            for w in ln.split():
+                counts[w] = counts.get(w, 0) + 1
+        words_sorted = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        hot_word, hot_cnt = words_sorted[0] if words_sorted else ("spark", 2)
+        correct_ans = f"{hot_word}: { [1] * hot_cnt }"
+        distractors = [f"{w}: { [1] * c }" for w, c in words_sorted[1:3]]
+        while len(distractors) < 2:
+            distractors.append(f"{hot_word}: {[1]}")
+        opts = [distractors[0], correct_ans, f"Tổng hợp tất cả các từ thành 1 danh sách chung"]
+        if len(distractors) > 1 and distractors[1] not in opts:
+            opts.append(distractors[1])
+        return {
+            "question": f"Ở bước Shuffle với đầu vào {lines}, khóa xuất hiện nhiều nhất ('{hot_word}') được gom thành nhóm nào trước khi sang Reduce?",
+            "options": opts[:4],
+            "correct_index": 1,
+            "explanation": f"Shuffle gom các cặp (khóa, giá trị) có cùng khóa '{hot_word}' ({hot_cnt} lần) về cùng một nút để Reduce cộng tổng.",
+        }
+
     if key not in _DEFAULT_TEMPLATE_ARRAYS:
         return None
-    clean_params = params if isinstance(params, dict) else {}
     arr = _sanitize_int_array(clean_params.get("array"), default=_DEFAULT_TEMPLATE_ARRAYS[key])
     n = len(arr)
 

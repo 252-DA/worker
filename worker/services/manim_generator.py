@@ -1485,6 +1485,443 @@ def render_quicksort_template(params: dict[str, Any] | None = None) -> str:
 '''
 
 
+def sanitize_reservoir_params(params: dict[str, Any] | None = None) -> tuple[int, list[str], int]:
+    """Chuẩn hóa tham số cho mẫu Reservoir Sampling (`k`, `stream_items`, `replace_slot`)."""
+    clean = params if isinstance(params, dict) else {}
+    try:
+        k = int(clean.get("k") if clean.get("k") is not None else 5)
+    except (TypeError, ValueError):
+        k = 5
+    k = max(3, min(6, k))
+
+    raw_items = clean.get("stream_items")
+    items: list[str] = []
+    if isinstance(raw_items, (list, tuple)):
+        for it in raw_items:
+            s = re.sub(r"\s+", " ", str(it or "").strip())[:8]
+            if s:
+                items.append(s)
+    if len(items) < k + 2:
+        items = [f"T{i + 1}" for i in range(max(k + 2, 7))]
+    else:
+        items = items[:10]
+
+    try:
+        replace_slot = int(
+            clean.get("replace_slot") if clean.get("replace_slot") is not None else (2 % k)
+        )
+    except (TypeError, ValueError):
+        replace_slot = 2 % k
+    replace_slot = max(0, min(k - 1, replace_slot))
+    return k, items, replace_slot
+
+
+def sanitize_mapreduce_lines(params: dict[str, Any] | None = None) -> list[str]:
+    """Chuẩn hóa danh sách dòng đầu vào cho mẫu MapReduce WordCount (`2..3` dòng ngắn)."""
+    clean = params if isinstance(params, dict) else {}
+    raw_lines = clean.get("lines")
+    parsed: list[str] = []
+    if isinstance(raw_lines, str):
+        raw_lines = [seg for seg in re.split(r"[\n,;]+", raw_lines) if seg.strip()]
+    if isinstance(raw_lines, (list, tuple)):
+        for line in raw_lines:
+            words = re.findall(r"[A-Za-z0-9_]+", str(line or "").lower())[:4]
+            if words:
+                parsed.append(" ".join(words))
+    if len(parsed) < 2:
+        return ["spark data", "spark stream"]
+    return parsed[:3]
+
+
+def render_reservoir_sampling_template(params: dict[str, Any] | None = None) -> str:
+    """Sinh code Manim cho Reservoir Sampling (Luồng dữ liệu -> Hộp mẫu kích thước cố định k)."""
+    params = params or {}
+    k, stream_items, replace_slot = sanitize_reservoir_params(params)
+    title_text = str(params.get("title") or f"Reservoir Sampling — Luồng dữ liệu & Hộp {k} ô")[:60]
+    pace = _sanitize_pace(params.get("pace"), default=1.0)
+    prelude = _template_preamble(
+        arr=list(range(k)),
+        pace=pace,
+        params=params,
+        default_focus={2, 4},
+    )
+
+    return prelude + f'''
+        K = {k!r}
+        stream_labels = {stream_items!r}
+        replace_idx = {replace_slot!r}
+
+        title = Text({title_text!r}, font_size=33, weight=BOLD, color=TEXT_PRIMARY).to_edge(UP, buff=0.28)
+        if title.width > 12.2:
+            title.scale_to_fit_width(12.2)
+
+        def make_banner(txt, col=ACCENT_BANNER):
+            b = Text(txt, font_size=23, weight=BOLD, color=col).next_to(title, DOWN, buff=0.18)
+            if b.width > 12.4:
+                b.scale_to_fit_width(12.4)
+            return b
+
+        # Làn luồng dữ liệu phía trên (y = 1.38)
+        stream_y = 1.38
+        lane = Line(np.array([-5.8, stream_y - 0.44, 0]), np.array([3.6, stream_y - 0.44, 0]), color=STROKE_DEFAULT, stroke_width=2.0)
+        lane_lbl = Text("Luồng dữ liệu:", font_size=20, weight=BOLD, color=TEXT_MUTED).move_to(np.array([-5.0, stream_y + 0.42, 0]))
+        counter_rect = RoundedRectangle(width=2.3, height=0.68, corner_radius=0.12, fill_color=PILL_BG, fill_opacity=1.0, stroke_color=STROKE_COMPARE, stroke_width=2.4).move_to(np.array([4.9, stream_y, 0]))
+        counter_txt = Text("n = 0", font_size=24, weight=BOLD, color=STROKE_COMPARE).move_to(counter_rect.get_center())
+
+        def make_stream_pill(label, x_pos, fc=BG_COMPARE, sc=STROKE_COMPARE):
+            r = RoundedRectangle(width=0.92, height=0.58, corner_radius=0.10, fill_color=fc, fill_opacity=1.0, stroke_color=sc, stroke_width=2.6)
+            t = Text(label, font_size=20, weight=BOLD, color=TEXT_PRIMARY)
+            if t.width > 0.78:
+                t.scale_to_fit_width(0.78)
+            return VGroup(r, t).move_to(np.array([x_pos, stream_y, 0]))
+
+        # Hộp mẫu k ô ở giữa (y = -0.35)
+        box_y = -0.35
+        slot_w = min(1.32, 7.6 / max(K, 1))
+        slot_h = 1.05
+        slot_gap = 0.24
+        step_x = slot_w + slot_gap
+        start_x = -((K - 1) * step_x) / 2.0
+
+        def slot_pos(idx):
+            return np.array([start_x + idx * step_x, box_y, 0.0])
+
+        outer_w = K * step_x + 0.6
+        reservoir_frame = RoundedRectangle(width=outer_w, height=1.75, corner_radius=0.18, fill_color=PILL_BG, fill_opacity=0.65, stroke_color=STROKE_DEFAULT, stroke_width=2.4).move_to(np.array([0.0, box_y - 0.05, 0.0]))
+        reservoir_title = Text(f"Hộp mẫu cố định (s = {{K}} ô)", font_size=20, weight=BOLD, color=TEXT_PRIMARY).next_to(reservoir_frame, UP, buff=0.10)
+
+        slots = []
+        slot_idx_lbls = VGroup()
+        slot_texts = [None] * K
+        for i in range(K):
+            r = RoundedRectangle(width=slot_w, height=slot_h, corner_radius=CORNER_R, fill_color=BG_DEFAULT, fill_opacity=1.0, stroke_color=STROKE_DEFAULT, stroke_width=2.5).move_to(slot_pos(i))
+            slots.append(r)
+            slot_idx_lbls.add(Text(f"[{{i}}]", font_size=17, color=TEXT_MUTED).next_to(r, DOWN, buff=0.10))
+
+        banner = make_banner(f"Luồng vô hạn nhưng bộ nhớ chỉ giữ đúng {{K}} phần tử!", STROKE_ACTIVE)
+        legend = make_legend("Luồng vào")
+
+        # Bước 0: Giới thiệu làn luồng & hộp rỗng
+        s0 = step_scale(0, 1.4 * P, P)
+        play_t(
+            FadeIn(title),
+            FadeIn(banner),
+            FadeIn(lane),
+            FadeIn(lane_lbl),
+            FadeIn(counter_rect),
+            FadeIn(counter_txt),
+            FadeIn(reservoir_frame),
+            FadeIn(reservoir_title),
+            FadeIn(VGroup(*slots)),
+            FadeIn(slot_idx_lbls),
+            FadeIn(legend),
+            run_time=0.95 * s0,
+        )
+        finish_step(0, 0.45 * P)
+
+        # Bước 1: Đưa K phần tử đầu tiên vào hộp (giữ hết) - gộp batch để render nhanh
+        s1 = step_scale(1, 2.4 * P, P)
+        b1 = make_banner(f"Bước 1: Đưa {{K}} phần tử đầu tiên vào lấp đầy hộp mẫu", STROKE_SORTED)
+        pills = [make_stream_pill(stream_labels[i], -3.5 + i * 1.15, BG_ACTIVE, STROKE_ACTIVE) for i in range(K)]
+        play_t(FadeOut(banner), FadeIn(b1), FadeIn(VGroup(*pills)), run_time=0.45 * s1)
+        banner = b1
+        new_cnt = Text(f"n = {{K}}", font_size=24, weight=BOLD, color=STROKE_COMPARE).move_to(counter_rect.get_center())
+        play_t(
+            LaggedStart(*[pills[i].animate(path_arc=-0.4).move_to(slot_pos(i)) for i in range(K)], lag_ratio=0.18),
+            FadeOut(counter_txt),
+            FadeIn(new_cnt),
+            run_time=1.20 * s1,
+            rate_func=smooth,
+        )
+        counter_txt = new_cnt
+        self.remove(*pills)
+        for i in range(K):
+            slots[i].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
+            in_lbl = Text(stream_labels[i], font_size=24, weight=BOLD, color=TEXT_PRIMARY).move_to(slot_pos(i))
+            if in_lbl.width > slot_w - 0.16:
+                in_lbl.scale_to_fit_width(slot_w - 0.16)
+            self.add(in_lbl)
+            slot_texts[i] = in_lbl
+        finish_step(1, 0.45 * P)
+
+        # Bước 2 (Trọng tâm): Phần tử thứ K+1 tới -> thanh xác suất K/(K+1) & thay thế ngẫu nhiên 1 ô
+        s2 = step_scale(2, 3.2 * P, 1.05 * P)
+        next_lbl = stream_labels[K]
+        arriving = make_stream_pill(next_lbl, 1.9, BG_ACTIVE, STROKE_ACTIVE)
+        b2 = make_banner(f"[Trọng tâm] Phần tử {{next_lbl}} tới (n = {{K + 1}}): giữ với xác suất {{K}}/{{K + 1}}", STROKE_ACTIVE)
+        cnt_k1 = Text(f"n = {{K + 1}}", font_size=24, weight=BOLD, color=STROKE_ACTIVE).move_to(counter_rect.get_center())
+
+        bar_y = -2.12
+        bar_max_w = 5.2
+        bar_bg = RoundedRectangle(width=bar_max_w, height=0.42, corner_radius=0.10, fill_color=BG_DEFAULT, fill_opacity=1.0, stroke_color=STROKE_DEFAULT, stroke_width=2.0).move_to(np.array([-0.2, bar_y, 0]))
+        ratio_1 = K / (K + 1.0)
+        fill_w1 = max(0.25, bar_max_w * ratio_1)
+        bar_fill = RoundedRectangle(width=fill_w1, height=0.36, corner_radius=0.08, fill_color=BG_ACTIVE, fill_opacity=1.0, stroke_width=0.0).align_to(bar_bg, LEFT).shift(RIGHT * 0.03)
+        bar_fill.set_y(bar_y)
+        prob_txt = Text(f"P(giữ) = {{K}}/{{K + 1}} ≈ {{int(round(ratio_1 * 100))}}%", font_size=21, weight=BOLD, color=STROKE_ACTIVE).next_to(bar_bg, RIGHT, buff=0.28)
+        play_t(
+            FadeOut(banner), FadeIn(b2),
+            FadeIn(arriving), FadeOut(counter_txt), FadeIn(cnt_k1),
+            FadeIn(bar_bg), FadeIn(bar_fill), FadeIn(prob_txt),
+            run_time=0.55 * s2,
+        )
+        banner = b2
+        counter_txt = cnt_k1
+
+        old_txt = slot_texts[replace_idx]
+        slots[replace_idx].set_fill(BG_ACTIVE).set_stroke(STROKE_ACTIVE, width=3.8)
+        play_t(
+            Circumscribe(arriving, color=STROKE_ACTIVE, buff=0.06),
+            slots[replace_idx].animate.shift(UP * 0.12),
+            old_txt.animate.shift(UP * 0.12),
+            run_time=0.42 * s2,
+            rate_func=there_and_back,
+        )
+        new_in = Text(next_lbl, font_size=24, weight=BOLD, color=TEXT_PRIMARY).move_to(slot_pos(replace_idx))
+        if new_in.width > slot_w - 0.16:
+            new_in.scale_to_fit_width(slot_w - 0.16)
+        play_t(
+            old_txt.animate(path_arc=0.6).shift(RIGHT * 2.0 + DOWN * 0.8).set_opacity(0.0),
+            arriving.animate(path_arc=-0.5).move_to(slot_pos(replace_idx)),
+            run_time=0.72 * s2,
+            rate_func=smooth,
+        )
+        self.remove(arriving, old_txt)
+        self.add(new_in)
+        slot_texts[replace_idx] = new_in
+        slots[replace_idx].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
+        finish_step(2, 0.55 * P)
+
+        # Bước 3 (Tua nhanh): n chạy tới 100 rồi 1000, thanh xác suất thu nhỏ dần nhưng > 0
+        s3 = step_scale(3, 1.8 * P, 0.45 * P if FAST_FORWARD else 0.85 * P)
+        b3 = make_banner("[Tua nhanh] Khi n tăng tới 100 rồi 1000, thanh s/n thu nhỏ dần nhưng > 0", STROKE_COMPARE)
+        for step_idx_big, (n_big, swap_slot, lbl_big) in enumerate(((100, (replace_idx + 1) % K, stream_labels[min(K + 1, len(stream_labels) - 1)]), (1000, (replace_idx + 2) % K, "T1000"))):
+            r_big = K / float(n_big)
+            w_big = max(0.14, bar_max_w * r_big)
+            new_bar = RoundedRectangle(width=w_big, height=0.36, corner_radius=0.06, fill_color=BG_COMPARE, fill_opacity=1.0, stroke_width=0.0).align_to(bar_bg, LEFT).shift(RIGHT * 0.03)
+            new_bar.set_y(bar_y)
+            new_pt = Text(f"P(giữ) = {{K}}/{{n_big}}", font_size=21, weight=BOLD, color=STROKE_COMPARE).next_to(bar_bg, RIGHT, buff=0.28)
+            new_cnt = Text(f"n = {{n_big}}", font_size=24, weight=BOLD, color=STROKE_COMPARE).move_to(counter_rect.get_center())
+            repl_txt = Text(lbl_big[:5], font_size=21, weight=BOLD, color=TEXT_PRIMARY).move_to(slot_pos(swap_slot))
+            slots[swap_slot].set_fill(BG_ACTIVE).set_stroke(STROKE_ACTIVE, width=3.2)
+            anims_big = [
+                FadeOut(bar_fill), FadeIn(new_bar),
+                FadeOut(prob_txt), FadeIn(new_pt),
+                FadeOut(counter_txt), FadeIn(new_cnt),
+                FadeOut(slot_texts[swap_slot]), FadeIn(repl_txt),
+            ]
+            if step_idx_big == 0:
+                anims_big.extend([FadeOut(banner), FadeIn(b3)])
+                banner = b3
+            play_t(*anims_big, run_time=0.52 * s3)
+            bar_fill, prob_txt, counter_txt, slot_texts[swap_slot] = new_bar, new_pt, new_cnt, repl_txt
+            slots[swap_slot].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.0)
+        finish_step(3, 0.35 * P)
+
+        # Bước 4 (Trọng tâm): Chứng minh công bằng từng thừa số tại chỗ thanh xác suất cũ
+        s4 = step_scale(4, 2.8 * P, P)
+        b4 = make_banner("[Trọng tâm] Theo dõi 1 phần tử trong hộp ở bước n + 1", STROKE_ACTIVE)
+        play_t(FadeOut(banner), FadeIn(b4), FadeOut(bar_bg), FadeOut(bar_fill), FadeOut(prob_txt), run_time=0.40 * s4)
+        banner = b4
+        focus_i = 0
+        slots[focus_i].set_fill(BG_ACTIVE).set_stroke(STROKE_ACTIVE, width=4.0)
+
+        f1 = Text(f"Đang ở trong hộp: {{K}}/n", font_size=23, weight=BOLD, color=STROKE_COMPARE).move_to(np.array([-3.2, bar_y, 0]))
+        f2 = Text("× Sống sót qua bước n+1: n/(n+1)", font_size=23, weight=BOLD, color=STROKE_ACTIVE).next_to(f1, RIGHT, buff=0.22)
+        f3 = Text(f"= {{K}}/(n+1)", font_size=25, weight=BOLD, color=STROKE_SORTED).next_to(f2, RIGHT, buff=0.22)
+        fg = VGroup(f1, f2, f3)
+        if fg.width > 12.2:
+            fg.scale_to_fit_width(12.2)
+            fg.move_to(np.array([0.0, bar_y, 0]))
+        play_t(Circumscribe(slots[focus_i], color=STROKE_ACTIVE, buff=0.06), FadeIn(f1), run_time=0.50 * s4)
+        play_t(FadeIn(f2), FadeIn(f3), run_time=0.70 * s4)
+        finish_step(4, 0.55 * P)
+
+        # Bước 5: Chốt kết quả công bằng K/n
+        s5 = step_scale(5, 1.5 * P, P)
+        slots[focus_i].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
+        b5 = make_banner(f"Hoàn tất: Mọi phần tử trong luồng đều có xác suất {{K}}/n", STROKE_SORTED)
+        play_t(FadeOut(banner), FadeIn(b5), *[Indicate(s, color=STROKE_SORTED, scale_factor=1.06) for s in slots], run_time=0.65 * s5)
+        finish_step(5, 1.0 * P)
+'''
+
+
+def render_mapreduce_flow_template(params: dict[str, Any] | None = None) -> str:
+    """Sinh code Manim cho MapReduce WordCount (INPUT -> MAP -> SHUFFLE -> REDUCE vẽ dần theo lời)."""
+    params = params or {}
+    lines = sanitize_mapreduce_lines(params)
+    title_text = str(params.get("title") or "MapReduce — Dòng dữ liệu qua Map, Shuffle & Reduce")[:60]
+    pace = _sanitize_pace(params.get("pace"), default=1.0)
+    prelude = _template_preamble(
+        arr=list(range(len(lines))),
+        pace=pace,
+        params=params,
+        default_focus={2},
+    )
+
+    tokens_by_line = [ln.split() for ln in lines]
+    flat_tokens: list[tuple[int, str]] = []
+    grouped: dict[str, list[int]] = {}
+    for li, toks in enumerate(tokens_by_line):
+        for w in toks:
+            if len(flat_tokens) < 6:
+                flat_tokens.append((li, w))
+                grouped.setdefault(w, []).append(1)
+
+    groups_list = sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:4]
+    hot_word = groups_list[0][0] if groups_list else "spark"
+
+    return prelude + f'''
+        input_lines = {lines!r}
+        flat_tokens = {flat_tokens!r}
+        groups_list = {groups_list!r}
+        hot_word = {hot_word!r}
+
+        title = Text({title_text!r}, font_size=33, weight=BOLD, color=TEXT_PRIMARY).to_edge(UP, buff=0.28)
+        if title.width > 12.2:
+            title.scale_to_fit_width(12.2)
+
+        def make_banner(txt, col=ACCENT_BANNER):
+            b = Text(txt, font_size=23, weight=BOLD, color=col).next_to(title, DOWN, buff=0.18)
+            if b.width > 12.4:
+                b.scale_to_fit_width(12.4)
+            return b
+
+        col_x = [-4.8, -1.65, 1.65, 4.8]
+        hdr_y = 1.72
+
+        def stage_header(idx, label, fc, sc):
+            box = RoundedRectangle(width=2.15, height=0.58, corner_radius=0.12, fill_color=fc, fill_opacity=1.0, stroke_color=sc, stroke_width=2.6).move_to(np.array([col_x[idx], hdr_y, 0]))
+            tx = Text(label, font_size=20, weight=BOLD, color=TEXT_PRIMARY).move_to(box.get_center())
+            return VGroup(box, tx)
+
+        def make_pill(txt, x, y, w=2.25, h=0.52, fc=BG_DEFAULT, sc=STROKE_DEFAULT):
+            r = RoundedRectangle(width=w, height=h, corner_radius=0.10, fill_color=fc, fill_opacity=1.0, stroke_color=sc, stroke_width=2.4)
+            t = Text(txt, font_size=18, weight=BOLD, color=TEXT_PRIMARY)
+            if t.width > w - 0.22:
+                t.scale_to_fit_width(w - 0.22)
+            return VGroup(r, t).move_to(np.array([x, y, 0]))
+
+        # Bước 0: INPUT splits
+        h_in = stage_header(0, "1. INPUT", BG_DEFAULT, STROKE_DEFAULT)
+        in_cards = []
+        for idx, ln in enumerate(input_lines):
+            card = make_pill(f"Dòng {{idx + 1}}: {{ln}}", col_x[0], 0.65 - idx * 1.15, w=2.5, h=0.78, fc=PILL_BG, sc=STROKE_DEFAULT)
+            in_cards.append(card)
+        banner = make_banner("Dữ liệu chia thành từng mảnh đầu vào (Splits)", STROKE_COMPARE)
+        legend = make_legend("Shuffle / Gom")
+
+        s0 = step_scale(0, 1.5 * P, P)
+        play_t(FadeIn(title), FadeIn(banner), FadeIn(h_in), FadeIn(VGroup(*in_cards)), FadeIn(legend), run_time=0.95 * s0)
+        finish_step(0, 0.45 * P)
+
+        # Bước 1: MAP tách từng từ thành cặp (từ, 1)
+        s1 = step_scale(1, 2.5 * P, P)
+        arr_1 = Arrow(np.array([col_x[0] + 1.18, hdr_y, 0]), np.array([col_x[1] - 1.18, hdr_y, 0]), buff=0.06, color=STROKE_COMPARE, stroke_width=3.5)
+        h_map = stage_header(1, "2. MAP", BG_COMPARE, STROKE_COMPARE)
+        b1 = make_banner("Bước MAP: Tách từng dòng thành các cặp (từ, 1)", STROKE_COMPARE)
+        play_t(FadeOut(banner), FadeIn(b1), GrowArrow(arr_1), FadeIn(h_map), run_time=0.50 * s1)
+        banner = b1
+
+        map_pills = []
+        for idx, (li, w) in enumerate(flat_tokens):
+            fc = BG_ACTIVE if w == hot_word else BG_COMPARE
+            sc = STROKE_ACTIVE if w == hot_word else STROKE_COMPARE
+            p = make_pill(f"({{w}}, 1)", col_x[1], 0.95 - idx * 0.62, w=2.05, h=0.48, fc=fc, sc=sc)
+            p.save_state()
+            p.move_to(in_cards[li].get_center()).scale(0.6)
+            map_pills.append(p)
+        play_t(*[p.animate.restore() for p in map_pills], run_time=0.95 * s1, rate_func=smooth)
+        finish_step(1, 0.45 * P)
+
+        # Bước 2 (Trọng tâm): SHUFFLE gom các cặp cùng khóa về một nhóm
+        s2 = step_scale(2, 3.2 * P, 1.05 * P)
+        arr_2 = Arrow(np.array([col_x[1] + 1.18, hdr_y, 0]), np.array([col_x[2] - 1.18, hdr_y, 0]), buff=0.06, color=STROKE_ACTIVE, stroke_width=3.5)
+        h_shf = stage_header(2, "3. SHUFFLE", BG_ACTIVE, STROKE_ACTIVE)
+        b2 = make_banner(f"[Trọng tâm] SHUFFLE: Gom mọi cặp có cùng khóa '{{hot_word}}' về 1 chỗ", STROKE_ACTIVE)
+        play_t(FadeOut(banner), FadeIn(b2), GrowArrow(arr_2), FadeIn(h_shf), run_time=0.50 * s2)
+        banner = b2
+
+        hot_pills = [map_pills[i] for i, (_, w) in enumerate(flat_tokens) if w == hot_word]
+        if hot_pills:
+            play_t(*[Circumscribe(p, color=STROKE_ACTIVE, buff=0.04) for p in hot_pills], run_time=0.45 * s2)
+        if not step_durs:
+            zoom_focus(np.array([col_x[2], 0.2, 0]), factor=0.90, rt=0.28 * s2)
+
+        shf_pills = []
+        for idx, (w, ones) in enumerate(groups_list):
+            fc = BG_ACTIVE if w == hot_word else BG_DEFAULT
+            sc = STROKE_ACTIVE if w == hot_word else STROKE_DEFAULT
+            p = make_pill(f"{{w}}: {{ones}}", col_x[2], 0.85 - idx * 0.82, w=2.35, h=0.60, fc=fc, sc=sc)
+            shf_pills.append(p)
+        play_t(*[FadeIn(p, shift=RIGHT * 0.35) for p in shf_pills], run_time=0.75 * s2, rate_func=smooth)
+        if not step_durs:
+            zoom_reset(rt=0.25 * s2)
+        finish_step(2, 0.55 * P)
+
+        # Bước 3: REDUCE cộng dồn từng nhóm thành kết quả cuối
+        s3 = step_scale(3, 2.2 * P, P)
+        arr_3 = Arrow(np.array([col_x[2] + 1.18, hdr_y, 0]), np.array([col_x[3] - 1.18, hdr_y, 0]), buff=0.06, color=STROKE_SORTED, stroke_width=3.5)
+        h_red = stage_header(3, "4. REDUCE", BG_SORTED, STROKE_SORTED)
+        b3 = make_banner("Bước REDUCE: Cộng dồn danh sách giá trị của từng khóa", STROKE_SORTED)
+        play_t(FadeOut(banner), FadeIn(b3), GrowArrow(arr_3), FadeIn(h_red), run_time=0.48 * s3)
+        banner = b3
+
+        red_pills = []
+        for idx, (w, ones) in enumerate(groups_list):
+            p = make_pill(f"({{w}}, {{len(ones)}})", col_x[3], 0.85 - idx * 0.82, w=2.15, h=0.60, fc=BG_SORTED, sc=STROKE_SORTED)
+            red_pills.append(p)
+        play_t(*[FadeIn(p, shift=RIGHT * 0.35) for p in red_pills], run_time=0.65 * s3, rate_func=smooth)
+        finish_step(3, 0.45 * P)
+
+        # Bước 4: Chốt toàn bộ luồng dữ liệu
+        s4 = step_scale(4, 1.5 * P, P)
+        b4 = make_banner("Hoàn tất MapReduce: Input → Map → Shuffle gom khóa → Reduce tổng", STROKE_SORTED)
+        play_t(FadeOut(banner), FadeIn(b4), run_time=0.40 * s4)
+        play_t(*[Indicate(p, color=STROKE_SORTED, scale_factor=1.06) for p in red_pills], run_time=0.55 * s4)
+        finish_step(4, 1.0 * P)
+'''
+
+
+TEMPLATE_CATALOG_INFO: list[dict[str, str]] = [
+    {
+        "name": "insertion_sort",
+        "topic": "Straight Insertion Sort (sắp xếp chèn trực tiếp trên mảng số)",
+    },
+    {
+        "name": "merge_sort",
+        "topic": "Merge Sort (chia để trị và trộn 2 con trỏ trên mảng số)",
+    },
+    {
+        "name": "selection_sort",
+        "topic": "Selection Sort (chọn phần tử nhỏ nhất từng lượt trên mảng số)",
+    },
+    {
+        "name": "bubble_sort",
+        "topic": "Bubble Sort (sắp xếp nổi bọt, dừng sớm khi không đổi chỗ)",
+    },
+    {
+        "name": "quicksort",
+        "topic": "QuickSort phân hoạch Lomuto (chọn pivot ở cuối và chia mảng)",
+    },
+    {
+        "name": "reservoir_sampling",
+        "topic": "Reservoir Sampling (lấy mẫu ngẫu nhiên kích thước cố định k trên luồng dữ liệu vô hạn)",
+    },
+    {
+        "name": "mapreduce_flow",
+        "topic": "MapReduce WordCount (dòng dữ liệu đi qua Input -> Map -> Shuffle gom khóa -> Reduce)",
+    },
+]
+
+
+def format_template_catalog_for_prompt() -> str:
+    """Định dạng danh sách 7 mẫu Manim chuẩn để prompt sinh kịch bản chọn tự động khi phù hợp."""
+    return "\n".join(
+        f"   - `{row['name']}`: {row['topic']}" for row in TEMPLATE_CATALOG_INFO
+    )
+
+
 TEMPLATE_REGISTRY: dict[str, Any] = {
     "insertion_sort": render_insertion_sort_template,
     "straight_insertion_sort": render_insertion_sort_template,
@@ -1493,6 +1930,10 @@ TEMPLATE_REGISTRY: dict[str, Any] = {
     "bubble_sort": render_bubble_sort_template,
     "quicksort": render_quicksort_template,
     "quick_sort": render_quicksort_template,
+    "reservoir_sampling": render_reservoir_sampling_template,
+    "stream_sampling": render_reservoir_sampling_template,
+    "mapreduce_flow": render_mapreduce_flow_template,
+    "mapreduce": render_mapreduce_flow_template,
 }
 
 

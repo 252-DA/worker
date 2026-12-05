@@ -30,6 +30,7 @@ from document_chunk.shared.result import Err, Ok, Result
 from worker.llm_role import LlmRole
 from worker.prompts import micro_content as prompts
 from worker.prompts._common import lo_line
+from worker.services.manim_generator import TEMPLATE_REGISTRY
 from worker.use_cases._chunk_text import (
     filter_chunks_in_page_range,
     format_page_chunks_text,
@@ -55,6 +56,7 @@ _HARD_MAX_NARRATION_WORDS = 135
 _CODE_VIOLATION_VERDICT = "style_violation"
 MAX_BULLETS_PER_SCENE = 4
 DEFAULT_VOICE = "vi-VN-HoaiMyNeural"
+VALID_SCENE_ROLES = ("hook", "predict", "reveal", "explain", "recap")
 
 
 @dataclass(frozen=True)
@@ -150,11 +152,29 @@ class _GeneratedCheckpoint(BaseModel):
 
 
 class _GeneratedScene(BaseModel):
+    role: str | None = None
     title: str
     slide_page: int = Field(ge=1)
     bullets: list[str] = Field(default_factory=list, max_length=6)
     narration: str
+    manim_template: str | None = None
     checkpoint: _GeneratedCheckpoint | None = None
+
+    @field_validator("role", mode="before")
+    @classmethod
+    def _coerce_role(cls, value: Any) -> str | None:
+        if not value or not isinstance(value, str):
+            return None
+        cleaned = value.strip().lower()
+        return cleaned if cleaned in VALID_SCENE_ROLES else None
+
+    @field_validator("manim_template", mode="before")
+    @classmethod
+    def _coerce_manim_template(cls, value: Any) -> str | None:
+        if not value or not isinstance(value, str):
+            return None
+        cleaned = value.strip().lower()
+        return cleaned if cleaned in TEMPLATE_REGISTRY else None
 
     @field_validator("checkpoint", mode="before")
     @classmethod
@@ -516,6 +536,7 @@ class GenerateVideoScriptUseCase:
             )
 
         ordered_scenes = [ordered_entries[i] for i in sorted(ordered_entries)]
+        _assign_default_scene_roles(ordered_scenes)
         _enforce_checkpoint_placement(ordered_scenes)
         script_obj: dict[str, Any] = {
             "voice": request.voice or DEFAULT_VOICE,
@@ -660,8 +681,32 @@ class GenerateVideoScriptUseCase:
             )
 
 
+def _assign_default_scene_roles(ordered_scenes: list[dict[str, Any]]) -> None:
+    """Bảo đảm mọi cảnh sinh bởi AI đều có nhãn `role` hợp lệ khi LLM bỏ sót."""
+    n = len(ordered_scenes)
+    if n == 0:
+        return
+    if n == 1:
+        if ordered_scenes[0].get("role") not in VALID_SCENE_ROLES:
+            ordered_scenes[0]["role"] = "explain"
+        return
+    for idx, sc in enumerate(ordered_scenes):
+        if sc.get("role") in VALID_SCENE_ROLES:
+            continue
+        if idx == 0:
+            sc["role"] = "hook"
+        elif idx == n - 1:
+            sc["role"] = "recap"
+        elif "checkpoint" in sc:
+            sc["role"] = "predict"
+        elif sc.get("visual_mode") == "MANIM_TEMPLATE":
+            sc["role"] = "reveal"
+        else:
+            sc["role"] = "explain"
+
+
 def _enforce_checkpoint_placement(ordered_scenes: list[dict[str, Any]]) -> None:
-    """Giữ tối đa 2 checkpoint ở các cảnh giữa bài; không đặt ở cảnh đầu/cuối khi có >= 3 cảnh."""
+    """Giữ tối đa 2 checkpoint ở các cảnh giữa bài (ưu tiên `role='predict'`); bỏ cảnh đầu/cuối khi >= 3 cảnh."""
     n = len(ordered_scenes)
     if n <= 1:
         for sc in ordered_scenes:
@@ -673,13 +718,19 @@ def _enforce_checkpoint_placement(ordered_scenes: list[dict[str, Any]]) -> None:
 
     ordered_scenes[0].pop("checkpoint", None)
     ordered_scenes[-1].pop("checkpoint", None)
-    kept = 0
-    for sc in ordered_scenes[1:-1]:
-        if "checkpoint" in sc:
-            if kept < 2:
-                kept += 1
-            else:
-                sc.pop("checkpoint", None)
+    middle_with_cp = [
+        idx for idx in range(1, n - 1) if "checkpoint" in ordered_scenes[idx]
+    ]
+    if len(middle_with_cp) <= 2:
+        return
+    prioritized = sorted(
+        middle_with_cp,
+        key=lambda idx: (0 if ordered_scenes[idx].get("role") == "predict" else 1, idx),
+    )
+    keep_set = set(prioritized[:2])
+    for idx in middle_with_cp:
+        if idx not in keep_set:
+            ordered_scenes[idx].pop("checkpoint", None)
 
 
 def _scene_to_dict(
@@ -710,6 +761,16 @@ def _scene_to_dict(
             "source_chunk_ids": list(source_chunk_ids[:20]),
         },
     }
+    if scene.role is not None:
+        result["role"] = scene.role
+    if scene.manim_template is not None:
+        result["visual_mode"] = "MANIM_TEMPLATE"
+        result["manim_template"] = scene.manim_template
+        result["manim_params"] = {
+            "theme": "warm",
+            "fast_forward": True,
+            "sync_steps": True,
+        }
     if scene.checkpoint is not None:
         cp_dict: dict[str, Any] = {
             "question": scene.checkpoint.question,
