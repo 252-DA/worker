@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,6 +24,10 @@ from document_chunk.shared.result import Err, Ok, Result
 
 from worker.llm_role import LlmRole
 from worker.prompts import micro_content as micro_prompts
+from worker.services.youtube_transcript import (
+    compute_transcript_slide_coverage,
+    fetch_youtube_segment_transcript,
+)
 from worker.use_cases._chunk_text import (
     filter_chunks_in_page_range,
     format_chunk_with_heading,
@@ -116,6 +121,10 @@ class GenerateMicroQuizRequest:
     count: int = DEFAULT_MICRO_QUIZ_COUNT
     question_types: tuple[str, ...] = DEFAULT_MICRO_QUIZ_TYPES
     source_chunks: tuple[dict[str, Any], ...] | None = None
+    youtube_video_id: str | None = None
+    youtube_start_sec: int | None = None
+    youtube_end_sec: int | None = None
+    youtube_transcript_text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -158,11 +167,13 @@ class GenerateMicroQuizUseCase:
         llm_profile: str | None = None,
         verifier: LlmRole | None = None,
         max_verification_retries: int = 2,
+        transcript_fetcher: Callable[..., dict[str, Any] | None] | None = None,
     ) -> None:
         self._metadata_store = metadata_store
         self._writer = LlmRole(client=llm_client, provider=llm_provider, profile=llm_profile)
         self._verifier = verifier or self._writer
         self._max_verification_retries = max_verification_retries
+        self._transcript_fetcher = transcript_fetcher or fetch_youtube_segment_transcript
 
     def execute(
         self, request: GenerateMicroQuizRequest
@@ -394,6 +405,64 @@ class GenerateMicroQuizUseCase:
                         f"[Kịch bản video đã soạn — chunk_id={chunk_ids[0]}]\n"
                         + "\n".join(script_lines)
                     )
+
+        yt_text = (request.youtube_transcript_text or "").strip()
+        yt_lang = None
+        yt_cue_count = None
+        if not yt_text and request.youtube_video_id:
+            fetched = self._transcript_fetcher(
+                request.youtube_video_id,
+                start_sec=request.youtube_start_sec,
+                end_sec=request.youtube_end_sec,
+            )
+            if isinstance(fetched, dict) and fetched.get("text"):
+                yt_text = str(fetched["text"]).strip()
+                yt_lang = fetched.get("language")
+                yt_cue_count = fetched.get("cue_count")
+
+        if yt_text:
+            coverage = (
+                compute_transcript_slide_coverage(
+                    yt_text, [content for _, _, content in raw_chunks]
+                )
+                if raw_chunks
+                else None
+            )
+            logger.info(
+                "generate_micro_quiz.youtube_transcript_attached",
+                micro_content_id=request.micro_content_id,
+                video_id=request.youtube_video_id,
+                start_sec=request.youtube_start_sec,
+                end_sec=request.youtube_end_sec,
+                language=yt_lang,
+                cue_count=yt_cue_count,
+                chars=len(yt_text),
+                slide_overlap_ratio=(coverage["overlap_ratio"] if coverage else None),
+            )
+            if request.youtube_end_sec is not None:
+                range_tag = f"{request.youtube_start_sec or 0}s–{request.youtube_end_sec}s"
+            elif request.youtube_start_sec is not None:
+                range_tag = f"từ {request.youtube_start_sec}s"
+            else:
+                range_tag = "toàn video"
+            yt_label = f"{request.youtube_video_id or 'segment'} ({range_tag})"
+            if not chunk_ids:
+                yt_cid = str(
+                    uuid.uuid5(
+                        _MICRO_QUIZ_ID_NAMESPACE,
+                        f"youtube:{request.micro_content_id}:{request.youtube_video_id or ''}",
+                    )
+                )
+                chunk_ids.append(yt_cid)
+                parts.append(
+                    f"[{len(parts) + 1}] (chunk_id={yt_cid}, source=youtube)\n"
+                    f"[Transcript video YouTube {yt_label}]\n{yt_text}"
+                )
+            else:
+                parts.append(
+                    f"[Transcript video YouTube {yt_label} — chunk_id={chunk_ids[0]}]\n"
+                    f"{yt_text}"
+                )
 
         return parts, chunk_ids
 

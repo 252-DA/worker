@@ -310,6 +310,7 @@ def micro_quiz_generation(
         f"và các trang slide {page_from}–{page_to} dưới đây.\n"
         "- TUYỆT ĐỐI KHÔNG đặt câu hỏi về khái niệm, đặc trưng hay ví dụ chưa được dạy trong kịch bản/"
         "slide nguồn bên dưới, kể cả khi khái niệm đó có xuất hiện trong phát biểu LO chung của học phần.\n"
+        "- Nếu có `[Transcript video YouTube ...]`, ưu tiên bám đúng các ý thực sự được giảng trong đoạn transcript YouTube đó và không hỏi chi tiết trên slide mà đoạn video không đề cập.\n"
         "- Mỗi câu hỏi cần rõ ràng, không mơ hồ, có đúng một ý kiểm tra trọng tâm của bài.\n"
         f"{kind.rules}"
         f"{SOURCE_LANGUAGE}"
@@ -351,7 +352,7 @@ def micro_quiz_verification(
             "Với mỗi câu hỏi, chấm:\n"
             "- `supported`: CẢ câu hỏi, đáp án đúng VÀ phần giải thích đều được dạy rõ ràng trong nguồn trên, và đáp án nhiễu không đúng.\n"
             "- `contradicted`: sai kiến thức so với nguồn hoặc đáp án/nhiễu bị ngược.\n"
-            "- `not_enough_evidence`: câu hỏi lấn sang khái niệm KHÔNG có trong kịch bản/dải trang slide này (ví dụ mượn ý từ LO chung chưa dạy) hoặc nguồn không đủ chứng minh đáp án.\n\n"
+            "- `not_enough_evidence`: câu hỏi lấn sang khái niệm KHÔNG có trong kịch bản/dải trang slide hay transcript video này (ví dụ mượn ý từ LO chung chưa dạy hoặc chi tiết trên slide không có trong đoạn video YouTube) hoặc nguồn không đủ chứng minh đáp án.\n\n"
             f"{kind.check_subject}:\n{rendered}\n\n"
             "Return strict JSON evaluating EVERY question index:\n"
             f'{{"verdicts":[{kind.verdicts}]}}'

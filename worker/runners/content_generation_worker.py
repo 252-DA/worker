@@ -454,8 +454,22 @@ def _micro_quiz_request(job: ContentGenerationJob) -> GenerateMicroQuizRequest:
     raw_chunks = scope.get("source_chunks") or scope.get("sourceChunks")
     source_chunks = tuple(raw_chunks) if isinstance(raw_chunks, list) else None
     script = scope.get("script") if isinstance(scope.get("script"), dict) else None
-    if not document_id and not source_chunks and not script:
-        raise ValueError("micro_quiz scope must include document_id, source_chunks, or script")
+    youtube_video_id = _scope_text(scope, "youtube_video_id", "youtubeVideoId")
+    youtube_start_sec = _scope_int(scope, "youtube_start_sec", "youtubeStartSec")
+    youtube_end_sec = _scope_int(scope, "youtube_end_sec", "youtubeEndSec")
+    youtube_transcript_text = _scope_text(
+        scope, "youtube_transcript_text", "youtubeTranscriptText"
+    )
+    if (
+        not document_id
+        and not source_chunks
+        and not script
+        and not youtube_video_id
+        and not youtube_transcript_text
+    ):
+        raise ValueError(
+            "micro_quiz scope must include document_id, source_chunks, script, youtube_video_id, or youtube_transcript_text"
+        )
     count = _scope_int(scope, "count") or DEFAULT_MICRO_QUIZ_COUNT
     count = max(1, min(10, count))
     return GenerateMicroQuizRequest(
@@ -473,6 +487,10 @@ def _micro_quiz_request(job: ContentGenerationJob) -> GenerateMicroQuizRequest:
         count=count,
         question_types=question_types,
         source_chunks=source_chunks,
+        youtube_video_id=youtube_video_id,
+        youtube_start_sec=youtube_start_sec,
+        youtube_end_sec=youtube_end_sec,
+        youtube_transcript_text=youtube_transcript_text,
     )
 
 
