@@ -8,7 +8,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         build-essential \
-        zlib1g-dev && \
+        zlib1g-dev \
+        libcairo2-dev \
+        libpango1.0-dev \
+        pkg-config && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

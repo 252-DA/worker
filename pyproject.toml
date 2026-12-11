@@ -25,6 +25,7 @@ dependencies = [
     # exist" next to torch+cpu, which breaks docling OCR/layout on image pages.
     "torchvision",
     "edge-tts>=7.0.0",
+    "manim>=0.18.0",
 ]
 
 [project.scripts]
