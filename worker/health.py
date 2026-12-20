@@ -372,7 +372,7 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
         template_name=template_name,
         template_params=template_params,
         custom_source_code=custom_source_code,
-        max_attempts=2 if visual_mode == "MANIM_AUTO" else 1,
+        max_attempts=3 if visual_mode == "MANIM_AUTO" else 1,
         timeout_seconds=95,
         resolution=(640, 360),
         fps=12,

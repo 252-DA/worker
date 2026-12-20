@@ -102,7 +102,7 @@ FORBIDDEN_TEX_NAMES: frozenset[str] = frozenset(
     }
 )
 
-MANIM_PROMPT_VERSION = "v3"
+MANIM_PROMPT_VERSION = "v4"
 
 MANIM_SYSTEM_PROMPT = """Bạn là chuyên gia lập trình hoạt họa sư phạm bằng Manim Community (v0.18–v0.22).
 Nhiệm vụ: Viết MỘT file Python Manim độc lập minh họa rõ ràng, trực quan nội dung cảnh bài giảng.
@@ -134,7 +134,7 @@ QUY TẮC BẮT BUỘC (VI PHẠM SẼ BỊ TỪ CHỐI):
      `if txt.width > box.width - 0.28: txt.scale_to_fit_width(box.width - 0.28)`
      `if txt.height > box.height - 0.20: txt.scale_to_fit_height(box.height - 0.20)`
    - Không để chữ chồng đè lên nhau hoặc tràn khỏi viền khung hình; dùng `FadeTransform` khi đổi dòng trạng thái.
-7. Thời lượng mục tiêu: Tổng `run_time` của các `self.play(...)` và `self.wait(...)` phải xấp xỉ thời lượng audio mục tiêu (sai lệch trong ±15%).
+7. Thời lượng mục tiêu: Tổng `run_time` của các `self.play(...)` và `self.wait(...)` phải xấp xỉ thời lượng audio mục tiêu (sai lệch trong ±15%). Mọi lệnh `self.play(...)` PHẢI có ít nhất 1 animation; nếu unpack danh sách (`self.play(*anims, ...)`) thì BẮT BUỘC kiểm tra `if anims:` trước; khi chỉ cần dừng hình hãy dùng `self.wait(...)`, tuyệt đối không gọi `self.play()` rỗng.
 8. Định nghĩa duy nhất một lớp kế thừa `MovingCameraScene` hoặc `Scene` tên là `GeneratedScene`.
 9. CHỈ trả về code Python trong duy nhất một khối ```python ... ```, không giải thích dài dòng bên ngoài.
 """
@@ -260,6 +260,8 @@ def _build_sandbox_env(tmp_dir: str) -> dict[str, str]:
         "XDG_CONFIG_HOME": config_dir,
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
+        "NO_COLOR": "1",
+        "TERM": "dumb",
     }
     for key in (
         "LANG",
@@ -367,6 +369,19 @@ def validate_manim_source_code(code: str) -> CodeValidationResult:
                     ),
                     error_category="LATEX_FORBIDDEN",
                 )
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "play"
+                and len(node.args) == 0
+            ):
+                return CodeValidationResult(
+                    valid=False,
+                    error=(
+                        f"Dòng {getattr(node, 'lineno', '?')}: gọi '.play()' không có animation nào; "
+                        "hãy truyền ít nhất 1 animation hoặc dùng self.wait(...)."
+                    ),
+                    error_category="LOGIC_ERROR",
+                )
         elif isinstance(node, ast.ClassDef):
             for base in node.bases:
                 base_name = (
@@ -388,6 +403,31 @@ def validate_manim_source_code(code: str) -> CodeValidationResult:
 
     chosen = "GeneratedScene" if "GeneratedScene" in scene_classes else scene_classes[0]
     return CodeValidationResult(valid=True, scene_class_name=chosen)
+
+
+def _extract_concise_manim_error(
+    stderr_text: str,
+    stdout_text: str,
+    max_chars: int = 1800,
+) -> str:
+    """Giữ cả khung dòng lỗi trong generated_scene.py lẫn thông báo Exception cuối cùng."""
+    combined = (stderr_text or stdout_text or "").strip()
+    if not combined or len(combined) <= max_chars:
+        return combined
+
+    marker = "generated_scene.py"
+    idx = combined.find(marker)
+    if idx == -1:
+        return combined[-max_chars:]
+
+    half = (max_chars - 5) // 2
+    head_start = max(0, idx - 120)
+    head_end = min(len(combined), head_start + half)
+    head = combined[head_start:head_end].rstrip()
+    tail = combined[-half:].lstrip()
+    if head_end >= len(combined) - half:
+        return combined[-max_chars:]
+    return f"{head}\n...\n{tail}"
 
 
 def classify_runtime_error(stderr_text: str) -> str:
@@ -546,6 +586,9 @@ class GeneratedScene(MovingCameraScene):
         def play_t(*anims, run_time=0.8, **kwargs):
             nonlocal step_elapsed
             rt = max(0.08, float(run_time))
+            if not anims:
+                wait_t(rt)
+                return
             self.play(*anims, run_time=rt, **kwargs)
             step_elapsed += rt
 
@@ -2338,19 +2381,32 @@ class ManimGenerator:
     ) -> str:
         is_en = str(request.language or "vi").strip().lower().startswith("en")
         lesson_topic = (request.lesson_topic or "").strip()
+        empty_play = "Called Scene.play with no animations" in (error_feedback or "")
         if is_en:
             topic_ctx = f" (lesson topic: '{lesson_topic}')" if lesson_topic else ""
+            hint = (
+                "\nHINT: Every `self.play(...)` must receive at least 1 animation. "
+                "Guard every unpacked call (`if anims: self.play(*anims, ...)`) and replace empty `self.play(...)` with `self.wait(...)`.\n"
+                if empty_play
+                else ""
+            )
             return (
                 f"Attempt {attempt - 1} generating Manim code for scene '{request.title}'{topic_ctx} failed.\n"
-                f"ERROR DETAILS:\n```\n{error_feedback[:1500]}\n```\n\n"
+                f"ERROR DETAILS:\n```\n{error_feedback[:1800]}\n```\n{hint}\n"
                 f"BROKEN SOURCE CODE:\n```python\n{broken_code}\n```\n\n"
                 f"Fix the error completely and return the full Python file "
                 f"(class `GeneratedScene`, no LaTeX/MathTex, follow VGroup rules, stay faithful to the lesson topic, keep ALL on-screen `Text(...)` labels in English)."
             )
         topic_ctx = f" (chủ đề bài học: '{lesson_topic}')" if lesson_topic else ""
+        hint = (
+            "\nGỢI Ý SỬA LỖI: Mọi lệnh `self.play(...)` phải có ít nhất 1 animation. "
+            "Hãy kiểm tra `if anims:` trước mỗi lệnh `self.play(*anims, ...)` và thay mọi lệnh `self.play()` rỗng bằng `self.wait(...)`.\n"
+            if empty_play
+            else ""
+        )
         return (
             f"Lần thử {attempt - 1} sinh code Manim cho cảnh '{request.title}'{topic_ctx} đã bị lỗi.\n"
-            f"THÔNG BÁO LỖI:\n```\n{error_feedback[:1500]}\n```\n\n"
+            f"THÔNG BÁO LỖI:\n```\n{error_feedback[:1800]}\n```\n{hint}\n"
             f"MÃ NGUỒN BỊ LỖI:\n```python\n{broken_code}\n```\n\n"
             f"Hãy sửa triệt để lỗi trên và trả về toàn bộ file Python hoàn chỉnh "
             f"(lớp `GeneratedScene`, không dùng LaTeX/MathTex, không vi phạm quy tắc VGroup, bám sát chủ đề bài học, giữ chữ `Text(...)` tiếng Việt có dấu UTF-8)."
@@ -2419,7 +2475,8 @@ class ManimGenerator:
 
             if completed.returncode != 0:
                 combined = stderr_text or stdout_text or f"Manim exit code {completed.returncode}"
-                return False, combined[-1500:], classify_runtime_error(combined)
+                concise = _extract_concise_manim_error(stderr_text, stdout_text) or combined[-1800:]
+                return False, concise, classify_runtime_error(combined)
 
             # Tìm file MP4 đầu ra (bỏ qua thư mục partial_movie_files)
             candidates = [
