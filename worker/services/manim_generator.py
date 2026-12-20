@@ -102,7 +102,7 @@ FORBIDDEN_TEX_NAMES: frozenset[str] = frozenset(
     }
 )
 
-MANIM_PROMPT_VERSION = "v2"
+MANIM_PROMPT_VERSION = "v3"
 
 MANIM_SYSTEM_PROMPT = """Bạn là chuyên gia lập trình hoạt họa sư phạm bằng Manim Community (v0.18–v0.22).
 Nhiệm vụ: Viết MỘT file Python Manim độc lập minh họa rõ ràng, trực quan nội dung cảnh bài giảng.
@@ -126,9 +126,14 @@ QUY TẮC BẮT BUỘC (VI PHẠM SẼ BỊ TỪ CHỐI):
    - Chỉ trực quan hóa đúng cấu trúc dữ liệu, biến số và thao tác xuất hiện trong chủ đề bài học (`lesson_topic`) và nội dung cảnh; tuyệt đối không tự bịa thêm thao tác hoán đổi phần tử nếu nội dung cảnh không mô tả việc đổi chỗ.
    - Chọn hình thái minh họa phù hợp tự nhiên với nội dung (ví dụ: dãy ô/con trỏ, nút/mũi tên, phương trình/đồ thị, hoặc luồng trạng thái) và giữ chú thích màu ngắn gọn khớp đúng ngữ nghĩa cảnh ở cạnh dưới khung hình.
    - Không chạy mọi bước đều tăm tắp: dừng lâu và phóng to nhẹ (`MovingCameraScene`) hoặc dùng `Circumscribe`/`Indicate` ở 1–2 bước trọng tâm; dùng `rate_func=smooth` cho chuyển động mượt.
-6. Bố cục an toàn 16:9 (khung 1280x720):
-   - Tiêu đề ở cạnh trên (`to_edge(UP, buff=0.35)`), `font_size` từ 30–36, chữ trong ô `>= 28` (gọi `.scale_to_fit_width(...)` nếu vượt `12.0`).
-   - Không để chữ chồng đè lên nhau; dùng `FadeTransform` khi đổi dòng trạng thái.
+6. Bố cục an toàn 16:9 (khung 1280x720) & CHỐNG TRÀN CHỮ KHỎI HỘP:
+   - Tiêu đề ở cạnh trên (`to_edge(UP, buff=0.35)`), `font_size` từ 30–34 (nếu `title.width > 12.0` thì gọi `title.scale_to_fit_width(12.0)`).
+   - Giá trị ngắn trong ô/nút dùng `font_size` từ 26–32; dòng giải thích / banner / chú thích dùng `font_size` từ 20–24, súc tích (`<= 55` ký tự mỗi dòng, hoặc tách thành 2 dòng bằng `\n`).
+   - Với hộp banner / thẻ chú thích: tạo `txt = Text(...)` TRƯỚC, giới hạn bề ngang (`if txt.width > 11.4: txt.scale_to_fit_width(11.4)`), rồi mới bọc bằng `SurroundingRectangle(txt, buff=0.22, corner_radius=0.18, ...)` HOẶC tính `RoundedRectangle(width=min(12.2, txt.width + 0.55), height=txt.height + 0.36, ...)`.
+   - Khi đặt `txt` vào bên trong bất kỳ hộp cố định `box` (`RoundedRectangle`/`Rectangle`) nào, BẮT BUỘC co chữ lọt gọn trong hộp trước khi căn giữa:
+     `if txt.width > box.width - 0.28: txt.scale_to_fit_width(box.width - 0.28)`
+     `if txt.height > box.height - 0.20: txt.scale_to_fit_height(box.height - 0.20)`
+   - Không để chữ chồng đè lên nhau hoặc tràn khỏi viền khung hình; dùng `FadeTransform` khi đổi dòng trạng thái.
 7. Thời lượng mục tiêu: Tổng `run_time` của các `self.play(...)` và `self.wait(...)` phải xấp xỉ thời lượng audio mục tiêu (sai lệch trong ±15%).
 8. Định nghĩa duy nhất một lớp kế thừa `MovingCameraScene` hoặc `Scene` tên là `GeneratedScene`.
 9. CHỈ trả về code Python trong duy nhất một khối ```python ... ```, không giải thích dài dòng bên ngoài.
@@ -2301,6 +2306,7 @@ class ManimGenerator:
                 f"- Visualize strictly the exact concepts, data structures, variables, and operations described in the lesson topic and narration above.\n"
                 f"- **Write 100% of ALL on-screen `Text(...)` labels, title, status banners, annotations, and bottom color legend in clear, natural English** "
                 f"(using neutral semantic labels matching this scene, e.g. 'Active', 'Highlight', 'Confirmed', 'Dimmed' — ZERO Vietnamese text on screen).\n"
+                f"- Ensure every `Text(...)` fits strictly inside its box/banner with padding (size banners dynamically via `SurroundingRectangle` or scale text to `box.width - 0.28`); never let text overflow a box or frame edge.\n"
                 f"- Animate step-by-step state transitions matching the narration, "
                 f"total duration approximately {request.target_duration_seconds:.1f} seconds, class name `GeneratedScene`."
             )
@@ -2316,6 +2322,7 @@ class ManimGenerator:
             f"YÊU CẦU BÁM SÁT NỘI DUNG & NGÔN NGỮ (BẮT BUỘC):\n"
             f"- Chỉ trực quan hóa đúng khái niệm, cấu trúc dữ liệu, biến số và thao tác xuất hiện trong chủ đề bài học và nội dung cảnh ở trên.\n"
             f"- Toàn bộ tiêu đề, nhãn trạng thái, chú thích màu và chữ `Text(...)` trên màn hình viết bằng **tiếng Việt có dấu đầy đủ (chuẩn UTF-8)** (ví dụ vai trò màu trung lập khớp cảnh: 'Đang xét', 'Điểm nhấn', 'Kết quả', 'Đã loại'; giữ nguyên thuật ngữ chuyên ngành gốc trong bài học).\n"
+            f"- Đảm bảo MỌI chữ `Text(...)` nằm gọn trong hộp/banner có khoảng đệm (co chữ theo `box.width - 0.28` hoặc dựng khung động bằng `SurroundingRectangle`); tuyệt đối không để chữ tràn khỏi viền hộp hoặc khung hình.\n"
             f"- Trực quan hóa từng bước biến đổi khớp với lời giảng, "
             f"tổng thời lượng animation khoảng {request.target_duration_seconds:.1f} giây, "
             f"đặt tên lớp là `GeneratedScene`."
