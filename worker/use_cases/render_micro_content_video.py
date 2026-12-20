@@ -273,7 +273,7 @@ class RenderMicroContentVideoUseCase:
                     template_name = scene.get("manim_template")
                     template_key = str(template_name or "").strip().lower()
                     qualifies_template_sync = (
-                        (visual_mode == "MANIM_TEMPLATE" or (visual_mode == "MANIM_AUTO" and template_key in TEMPLATE_REGISTRY))
+                        (visual_mode == "MANIM_TEMPLATE" and template_key in TEMPLATE_REGISTRY)
                         and self.manim_generator is not None
                         and not custom_clip_path
                         and not manim_clip_key
@@ -413,7 +413,7 @@ class RenderMicroContentVideoUseCase:
                                 bullets=[str(b) for b in bullets] if isinstance(bullets, list) else [],
                                 target_duration_seconds=duration,
                                 visual_mode=visual_mode,
-                                template_name=scene.get("manim_template"),
+                                template_name=scene.get("manim_template") if visual_mode == "MANIM_TEMPLATE" else None,
                                 template_params=req_params if (effective_template_params is not None or visual_mode == "MANIM_TEMPLATE") else None,
                                 custom_source_code=scene.get("manim_source_code"),
                                 course_id=request.course_id,

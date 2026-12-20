@@ -1978,7 +1978,7 @@ class ManimGenerator:
 
         # Tầng 1: Parameterized Template
         template_key = (request.template_name or "").strip().lower()
-        if mode == "MANIM_TEMPLATE" or (template_key and template_key in TEMPLATE_REGISTRY):
+        if mode == "MANIM_TEMPLATE":
             builder = TEMPLATE_REGISTRY.get(template_key)
             if builder is None:
                 return ManimGenerationResult(

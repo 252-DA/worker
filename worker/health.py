@@ -270,8 +270,16 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
     narration = str(data.get("narration") or "").strip()
     raw_bullets = data.get("bullets")
     bullets = [str(b).strip() for b in raw_bullets if str(b).strip()] if isinstance(raw_bullets, list) else []
-    template_name = str(data.get("manim_template") or "").strip().lower() or None
-    template_params = data.get("manim_params") if isinstance(data.get("manim_params"), dict) else None
+    template_name = (
+        str(data.get("manim_template") or "").strip().lower() or None
+        if visual_mode == "MANIM_TEMPLATE"
+        else None
+    )
+    template_params = (
+        data.get("manim_params")
+        if (visual_mode == "MANIM_TEMPLATE" and isinstance(data.get("manim_params"), dict))
+        else None
+    )
     no_cache = bool(data.get("no_cache", False))
     custom_source_code = (
         None
