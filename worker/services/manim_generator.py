@@ -102,27 +102,30 @@ FORBIDDEN_TEX_NAMES: frozenset[str] = frozenset(
     }
 )
 
+MANIM_PROMPT_VERSION = "v2"
+
 MANIM_SYSTEM_PROMPT = """Bạn là chuyên gia lập trình hoạt họa sư phạm bằng Manim Community (v0.18–v0.22).
 Nhiệm vụ: Viết MỘT file Python Manim độc lập minh họa rõ ràng, trực quan nội dung cảnh bài giảng.
 
 QUY TẮC BẮT BUỘC (VI PHẠM SẼ BỊ TỪ CHỐI):
 1. CHỈ import từ: `from manim import *`, `import numpy as np`, `import math`. CẤM import `os`, `sys`, `subprocess`, `pathlib`, `manim.*` nội bộ.
 2. CẤM TUYỆT ĐỐI dùng `MathTex`, `Tex`, `TexTemplate`, `BulletedList` (môi trường không có LaTeX). Chỉ dùng `Text(...)` cho mọi chữ, số và ký hiệu toán học (dùng Unicode như ≤, ≥, →, ×, O(n log n); tránh emoji).
-3. Bảng màu ấm dễ chịu, chữ to rõ cho thiết bị di động (Plass 2014 / Brom 2018):
+3. Bảng màu ấm trung lập theo vai trò ngữ nghĩa (Plass 2014 / Brom 2018):
    - Nền kem ấm: `self.camera.background_color = "#FAF6EE"`
-   - Ô mặc định: fill `#FFF7ED`, stroke `#C9B49A`, chữ `#1C1917`
-   - Ô đang xét / pivot (active): fill `#FEF3C7`, stroke `#D97706`
-   - Ô đang so sánh (compare): fill `#E0F2FE`, stroke `#0284C7`
-   - Ô đã sắp xếp / kết quả (sorted): fill `#DCFCE7`, stroke `#15803D`
+   - Mặc định (Default): fill `#FFF7ED`, stroke `#C9B49A`, chữ `#1C1917`
+   - Phần tử đang xét (Active): fill `#FEF3C7`, stroke `#D97706`
+   - Điểm nhấn / So sánh (Highlight): fill `#E0F2FE`, stroke `#0284C7`
+   - Kết quả / Đích (Confirmed): fill `#DCFCE7`, stroke `#15803D`
+   - Phần bị loại / Nền (Dimmed): fill `#F5F5F4`, stroke `#D6D3D1` (giảm opacity khoảng `0.45` khi cần làm mờ phần không còn xét)
    - Điểm nhấn banner: `#C2410C`, chữ phụ `#57534E`, bo góc `corner_radius=0.18`
 4. QUY TẮC VGROUP KHÔNG LỆCH TỌA ĐỘ:
-   - Mỗi ô mảng là `cell = VGroup(RoundedRectangle(...), Text(...))`.
+   - Mỗi khối nhãn/ô là `cell = VGroup(RoundedRectangle(...), Text(...))`.
    - TUYỆT ĐỐI KHÔNG gọi `cell.animate.move_to(...)` và `cell[0].animate.set_fill(...)` trong CÙNG MỘT lệnh `self.play(...)` (Manim sẽ giữ nguyên hộp con ở vị trí cũ gây lệch khỏi chữ).
    - Hãy gọi `cell[0].set_fill(...).set_stroke(...)` TRƯỚC lệnh `self.play(cell.animate.move_to(...))` hoặc tách thành 2 lệnh `self.play` riêng biệt.
-5. Nhịp độ sư phạm có điểm nhấn & Chú thích vai trò màu:
-   - Không chạy mọi bước đều tăm tắp: dừng lâu và phóng to nhẹ (`MovingCameraScene`) hoặc dùng `Circumscribe`/`Indicate` ở 1–2 bước trọng tâm; các bước lặp quen thuộc chạy gọn hơn.
-   - Trước khi hoán đổi vị trí, tạo chuyển động báo trước nhẹ (`shift(UP * 0.14)` với `rate_func=there_and_back`) và dùng `rate_func=smooth`.
-   - Đặt chú thích màu ngắn gọn (Đang xét / So sánh / Đã xếp) ở cạnh dưới khung hình.
+5. Bám sát chủ đề & nhịp độ sư phạm có điểm nhấn:
+   - Chỉ trực quan hóa đúng cấu trúc dữ liệu, biến số và thao tác xuất hiện trong chủ đề bài học (`lesson_topic`) và nội dung cảnh; tuyệt đối không tự bịa thêm thao tác hoán đổi phần tử nếu nội dung cảnh không mô tả việc đổi chỗ.
+   - Chọn hình thái minh họa phù hợp tự nhiên với nội dung (ví dụ: dãy ô/con trỏ, nút/mũi tên, phương trình/đồ thị, hoặc luồng trạng thái) và giữ chú thích màu ngắn gọn khớp đúng ngữ nghĩa cảnh ở cạnh dưới khung hình.
+   - Không chạy mọi bước đều tăm tắp: dừng lâu và phóng to nhẹ (`MovingCameraScene`) hoặc dùng `Circumscribe`/`Indicate` ở 1–2 bước trọng tâm; dùng `rate_func=smooth` cho chuyển động mượt.
 6. Bố cục an toàn 16:9 (khung 1280x720):
    - Tiêu đề ở cạnh trên (`to_edge(UP, buff=0.35)`), `font_size` từ 30–36, chữ trong ô `>= 28` (gọi `.scale_to_fit_width(...)` nếu vượt `12.0`).
    - Không để chữ chồng đè lên nhau; dùng `FadeTransform` khi đổi dòng trạng thái.
@@ -199,6 +202,7 @@ class ManimGenerationRequest:
     fps: int = 25
     course_id: str | None = None
     language: str = "vi"
+    lesson_topic: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2282,30 +2286,37 @@ class ManimGenerator:
 
     def _build_initial_prompt(self, request: ManimGenerationRequest) -> str:
         is_en = str(request.language or "vi").strip().lower().startswith("en")
+        lesson_topic = (request.lesson_topic or "").strip()
         if is_en:
             bullets_str = "\n".join(f"- {b}" for b in request.bullets) if request.bullets else "(None)"
+            topic_line = f"- Lesson topic: {lesson_topic}\n" if lesson_topic else ""
             return (
                 f"Write a standalone Manim scene script visualizing the following lecture scene:\n"
+                f"{topic_line}"
                 f"- Scene title: {request.title}\n"
                 f"- Target audio duration: {request.target_duration_seconds:.1f} seconds\n"
                 f"- Key bullets:\n{bullets_str}\n"
                 f"- Narration:\n{request.narration}\n\n"
-                f"LANGUAGE REQUIREMENT (STRICT):\n"
+                f"STRICT GROUNDING & LANGUAGE REQUIREMENTS:\n"
+                f"- Visualize strictly the exact concepts, data structures, variables, and operations described in the lesson topic and narration above.\n"
                 f"- **Write 100% of ALL on-screen `Text(...)` labels, title, status banners, annotations, and bottom color legend in clear, natural English** "
-                f"(e.g. 'Active / Pivot', 'Comparing', 'Sorted / Done' — ZERO Vietnamese text on screen).\n"
-                f"- Animate step-by-step data/algorithm state transitions matching the narration, "
+                f"(using neutral semantic labels matching this scene, e.g. 'Active', 'Highlight', 'Confirmed', 'Dimmed' — ZERO Vietnamese text on screen).\n"
+                f"- Animate step-by-step state transitions matching the narration, "
                 f"total duration approximately {request.target_duration_seconds:.1f} seconds, class name `GeneratedScene`."
             )
         bullets_str = "\n".join(f"- {b}" for b in request.bullets) if request.bullets else "(Không có)"
+        topic_line = f"- Chủ đề bài học (lesson_topic): {lesson_topic}\n" if lesson_topic else ""
         return (
             f"Hãy viết script Manim minh họa trực quan cho cảnh bài giảng sau:\n"
+            f"{topic_line}"
             f"- Tiêu đề cảnh: {request.title}\n"
             f"- Thời lượng audio mục tiêu: {request.target_duration_seconds:.1f} giây\n"
             f"- Các ý chính (bullets):\n{bullets_str}\n"
             f"- Lời giảng (narration):\n{request.narration}\n\n"
-            f"YÊU CẦU NGÔN NGỮ (BẮT BUỘC):\n"
-            f"- Toàn bộ tiêu đề, nhãn trạng thái, chú thích màu và chữ `Text(...)` trên màn hình viết bằng **tiếng Việt có dấu đầy đủ (chuẩn UTF-8)** (giữ nguyên thuật ngữ kỹ thuật như Binary Search, BFS, Queue, Stack, Pivot).\n"
-            f"- Trực quan hóa từng bước biến đổi dữ liệu/cấu trúc khớp với lời giảng, "
+            f"YÊU CẦU BÁM SÁT NỘI DUNG & NGÔN NGỮ (BẮT BUỘC):\n"
+            f"- Chỉ trực quan hóa đúng khái niệm, cấu trúc dữ liệu, biến số và thao tác xuất hiện trong chủ đề bài học và nội dung cảnh ở trên.\n"
+            f"- Toàn bộ tiêu đề, nhãn trạng thái, chú thích màu và chữ `Text(...)` trên màn hình viết bằng **tiếng Việt có dấu đầy đủ (chuẩn UTF-8)** (ví dụ vai trò màu trung lập khớp cảnh: 'Đang xét', 'Điểm nhấn', 'Kết quả', 'Đã loại'; giữ nguyên thuật ngữ chuyên ngành gốc trong bài học).\n"
+            f"- Trực quan hóa từng bước biến đổi khớp với lời giảng, "
             f"tổng thời lượng animation khoảng {request.target_duration_seconds:.1f} giây, "
             f"đặt tên lớp là `GeneratedScene`."
         )
@@ -2319,20 +2330,23 @@ class ManimGenerator:
         attempt: int,
     ) -> str:
         is_en = str(request.language or "vi").strip().lower().startswith("en")
+        lesson_topic = (request.lesson_topic or "").strip()
         if is_en:
+            topic_ctx = f" (lesson topic: '{lesson_topic}')" if lesson_topic else ""
             return (
-                f"Attempt {attempt - 1} generating Manim code for scene '{request.title}' failed.\n"
+                f"Attempt {attempt - 1} generating Manim code for scene '{request.title}'{topic_ctx} failed.\n"
                 f"ERROR DETAILS:\n```\n{error_feedback[:1500]}\n```\n\n"
                 f"BROKEN SOURCE CODE:\n```python\n{broken_code}\n```\n\n"
                 f"Fix the error completely and return the full Python file "
-                f"(class `GeneratedScene`, no LaTeX/MathTex, follow VGroup rules, keep ALL on-screen `Text(...)` labels in English)."
+                f"(class `GeneratedScene`, no LaTeX/MathTex, follow VGroup rules, stay faithful to the lesson topic, keep ALL on-screen `Text(...)` labels in English)."
             )
+        topic_ctx = f" (chủ đề bài học: '{lesson_topic}')" if lesson_topic else ""
         return (
-            f"Lần thử {attempt - 1} sinh code Manim cho cảnh '{request.title}' đã bị lỗi.\n"
+            f"Lần thử {attempt - 1} sinh code Manim cho cảnh '{request.title}'{topic_ctx} đã bị lỗi.\n"
             f"THÔNG BÁO LỖI:\n```\n{error_feedback[:1500]}\n```\n\n"
             f"MÃ NGUỒN BỊ LỖI:\n```python\n{broken_code}\n```\n\n"
             f"Hãy sửa triệt để lỗi trên và trả về toàn bộ file Python hoàn chỉnh "
-            f"(lớp `GeneratedScene`, không dùng LaTeX/MathTex, không vi phạm quy tắc VGroup, giữ chữ `Text(...)` tiếng Việt có dấu UTF-8)."
+            f"(lớp `GeneratedScene`, không dùng LaTeX/MathTex, không vi phạm quy tắc VGroup, bám sát chủ đề bài học, giữ chữ `Text(...)` tiếng Việt có dấu UTF-8)."
         )
 
     async def _render_manim_subprocess(

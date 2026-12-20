@@ -260,7 +260,7 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
     phục vụ nút "Xem trước cảnh Manim" trên giao diện biên tập web.
     """
     import asyncio
-    from worker.services.manim_generator import ManimGenerationRequest
+    from worker.services.manim_generator import MANIM_PROMPT_VERSION, ManimGenerationRequest
 
     visual_mode = str(data.get("visual_mode") or "MANIM_TEMPLATE").strip().upper()
     if visual_mode not in ("MANIM_TEMPLATE", "MANIM_AUTO", "MANIM_CUSTOM"):
@@ -296,6 +296,7 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
     )
     raw_lang = str(data.get("language") or "").strip().lower()
     lang = ("en" if raw_lang.startswith("en") else "vi") if raw_lang else language_from_voice(data.get("voice"))
+    lesson_topic = str(data.get("lesson_topic") or data.get("topic") or "").strip()[:160] or None
     course_id = str(data.get("course_id") or "").strip() or None
 
     if visual_mode == "MANIM_CUSTOM" and not custom_source_code:
@@ -317,6 +318,7 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
     if should_check_cache and not no_cache:
         cache_obj: dict = {
             "v": 4,
+            "prompt_version": MANIM_PROMPT_VERSION,
             "visual_mode": visual_mode,
             "language": lang,
         }
@@ -335,6 +337,7 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
             cache_obj["template_name"] = template_name
             cache_obj["template_params"] = norm_params
         else:
+            cache_obj["lesson_topic"] = lesson_topic
             cache_obj["custom_source_code"] = custom_source_code
 
         cache_material = json.dumps(cache_obj, sort_keys=True, ensure_ascii=False)
@@ -375,6 +378,7 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
         fps=12,
         course_id=course_id,
         language=lang,
+        lesson_topic=lesson_topic,
     )
 
     need_llm = visual_mode == "MANIM_AUTO" and not custom_source_code

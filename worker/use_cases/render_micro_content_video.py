@@ -186,6 +186,11 @@ class RenderMicroContentVideoUseCase:
                 script_theme = normalize_theme(
                     request.script.get("theme") if isinstance(request.script, dict) else None
                 )
+                script_topic = (
+                    str(request.script.get("topic") or "").strip()[:160] or None
+                    if isinstance(request.script, dict)
+                    else None
+                )
                 tts_cue_supports_rate = (
                     _supports_kwarg(self.tts_client.synthesize_with_cues, "rate")  # type: ignore[attr-defined]
                     if use_cue_tts
@@ -424,6 +429,7 @@ class RenderMicroContentVideoUseCase:
                                 custom_source_code=scene.get("manim_source_code"),
                                 course_id=request.course_id,
                                 language=scene_lang,
+                                lesson_topic=script_topic,
                             )
                             gen_res = await self.manim_generator.generate_scene_clip(
                                 gen_req, local_gen_clip
