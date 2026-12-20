@@ -100,7 +100,8 @@ def _to_cp_dict(cp: _CheckpointSchema) -> dict[str, Any]:
     return out
 
 
-def _pick_distinct_index_options(correct_idx: int, n: int) -> tuple[list[str], int]:
+def _pick_distinct_index_options(correct_idx: int, n: int, *, language: str = "vi") -> tuple[list[str], int]:
+    is_en = str(language or "vi").strip().lower().startswith("en")
     candidates = [correct_idx]
     for offset in (1, -1, 2, -2, 3, -3):
         if len(candidates) >= 4:
@@ -114,7 +115,8 @@ def _pick_distinct_index_options(correct_idx: int, n: int) -> tuple[list[str], i
         if idx not in candidates:
             candidates.append(idx)
     ordered = sorted(candidates)
-    options = [f"Vị trí [{i}]" for i in ordered]
+    prefix = "Index" if is_en else "Vị trí"
+    options = [f"{prefix} [{i}]" for i in ordered]
     return options, ordered.index(correct_idx)
 
 
@@ -138,15 +140,26 @@ def _pick_distinct_value_options(correct_val: int, arr: list[int]) -> tuple[list
 def build_template_checkpoint(
     template_name: str | None,
     params: dict[str, Any] | None = None,
+    *,
+    language: str | None = None,
 ) -> dict[str, Any] | None:
     """Sinh câu hỏi dự đoán chính xác 100% theo trạng thái dữ liệu cho 7 mẫu thuật toán/luồng."""
     key = str(template_name or "").strip().lower()
     clean_params = params if isinstance(params, dict) else {}
+    eff_lang = str(language or clean_params.get("language") or "vi").strip().lower()
+    is_en = eff_lang.startswith("en")
 
     if key in ("reservoir_sampling", "stream_sampling"):
         k, stream_items, _ = sanitize_reservoir_params(clean_params)
         next_lbl = stream_items[k]
         opts = [f"1/{k + 1}", "1/2", f"{k}/{k + 1}", f"1/{k}"]
+        if is_en:
+            return {
+                "question": f"When item {next_lbl} (the {k + 1}th item in the stream) reaches a reservoir of size {k}, what probability keeps the sample fair?",
+                "options": opts,
+                "correct_index": 2,
+                "explanation": f"To give all n = {k + 1} items equal probability {k}/{k + 1}, keep item {k + 1} with probability {k}/{k + 1} and replace a random slot.",
+            }
         return {
             "question": f"Khi phần tử {next_lbl} (thứ {k + 1} trong luồng) đi tới hộp mẫu kích thước {k}, xác suất giữ lại phần tử này là bao nhiêu để mẫu vẫn công bằng?",
             "options": opts,
@@ -166,9 +179,21 @@ def build_template_checkpoint(
         distractors = [f"{w}: { [1] * c }" for w, c in words_sorted[1:3]]
         while len(distractors) < 2:
             distractors.append(f"{hot_word}: {[1]}")
-        opts = [distractors[0], correct_ans, f"Tổng hợp tất cả các từ thành 1 danh sách chung"]
+        fallback_opt = (
+            "Merge all words into a single combined list"
+            if is_en
+            else "Tổng hợp tất cả các từ thành 1 danh sách chung"
+        )
+        opts = [distractors[0], correct_ans, fallback_opt]
         if len(distractors) > 1 and distractors[1] not in opts:
             opts.append(distractors[1])
+        if is_en:
+            return {
+                "question": f"During Shuffle on input {lines}, how is the most frequent key ('{hot_word}') grouped before Reduce?",
+                "options": opts[:4],
+                "correct_index": 1,
+                "explanation": f"Shuffle groups every (key, value) pair sharing key '{hot_word}' ({hot_cnt} occurrences) together for Reduce to sum.",
+            }
         return {
             "question": f"Ở bước Shuffle với đầu vào {lines}, khóa xuất hiện nhiều nhất ('{hot_word}') được gom thành nhóm nào trước khi sang Reduce?",
             "options": opts[:4],
@@ -202,7 +227,19 @@ def build_template_checkpoint(
                 key_val = k_val
                 target_idx = w + 1
                 shifts = cur_shifts
-        options, correct_index = _pick_distinct_index_options(target_idx, n)
+        options, correct_index = _pick_distinct_index_options(target_idx, n, language=eff_lang)
+        if is_en:
+            explanation = (
+                f"In pass {focus_pass}, key {key_val} is smaller than {shifts} preceding element(s), shifting them right and inserting at index [{target_idx}]."
+                if shifts > 0
+                else f"In pass {focus_pass}, no preceding element is larger than {key_val}, so it stays at index [{target_idx}]."
+            )
+            return {
+                "question": f"In Insertion Sort on {arr}, when inspecting key = {key_val} in pass {focus_pass}, at which index is it inserted?",
+                "options": options,
+                "correct_index": correct_index,
+                "explanation": explanation,
+            }
         explanation = (
             f"Ở lượt {focus_pass}, khóa {key_val} nhỏ hơn {shifts} phần tử đứng trước nên dời chúng sang phải và chèn vào vị trí [{target_idx}]."
             if shifts > 0
@@ -219,6 +256,13 @@ def build_template_checkpoint(
         min_idx = min(range(n), key=lambda i: arr[i])
         min_val = arr[min_idx]
         options, correct_index = _pick_distinct_value_options(min_val, arr)
+        if is_en:
+            return {
+                "question": f"On the first pass of Selection Sort over {arr}, which minimum value is selected to move to index [0]?",
+                "options": options,
+                "correct_index": correct_index,
+                "explanation": f"Scanning {arr}, the smallest value is {min_val} at index [{min_idx}], so it swaps to index [0].",
+            }
         return {
             "question": f"Ở lượt đầu tiên của Selection Sort trên mảng {arr}, giá trị nào nhỏ nhất được chọn để đưa về vị trí [0]?",
             "options": options,
@@ -235,6 +279,13 @@ def build_template_checkpoint(
                 sim[j], sim[j + 1] = sim[j + 1], sim[j]
                 swaps += 1
         options, correct_index = _pick_distinct_value_options(max_val, arr)
+        if is_en:
+            return {
+                "question": f"After the first pass of Bubble Sort on {arr}, which element bubbles up to the final index [{n - 1}]?",
+                "options": options,
+                "correct_index": correct_index,
+                "explanation": f"After {swaps} adjacent swaps in pass 1, the maximum value {max_val} reaches index [{n - 1}].",
+            }
         return {
             "question": f"Sau lượt duyệt đầu tiên của Bubble Sort trên mảng {arr}, phần tử nào sẽ nổi lên đúng vị trí cuối [{n - 1}]?",
             "options": options,
@@ -255,6 +306,13 @@ def build_template_checkpoint(
             pool.append(right_vals[1])
         pool.extend(arr)
         options, correct_index = _pick_distinct_value_options(first_pick, pool)
+        if is_en:
+            return {
+                "question": f"When merging the sorted halves {left_vals} and {right_vals} in Merge Sort, which value enters the output array first?",
+                "options": options,
+                "correct_index": correct_index,
+                "explanation": f"Comparing the fronts {lv} (left) and {rv} (right), the smaller value {first_pick} is chosen first.",
+            }
         return {
             "question": f"Khi trộn hai nửa đã sắp xếp {left_vals} và {right_vals} trong Merge Sort, giá trị nào được đưa xuống mảng kết quả đầu tiên?",
             "options": options,
@@ -265,8 +323,15 @@ def build_template_checkpoint(
     # quicksort / quick_sort (Lomuto)
     pivot_val = arr[-1]
     p_idx = sum(1 for x in arr[:-1] if x <= pivot_val)
-    options, correct_index = _pick_distinct_index_options(p_idx, n)
+    options, correct_index = _pick_distinct_index_options(p_idx, n, language=eff_lang)
     le_count = p_idx
+    if is_en:
+        return {
+            "question": f"In QuickSort Lomuto partition on {arr} (pivot = {pivot_val} at the end), at which index does the pivot land after the first partition?",
+            "options": options,
+            "correct_index": correct_index,
+            "explanation": f"{le_count} element(s) <= {pivot_val} move left, placing pivot {pivot_val} at final index [{p_idx}].",
+        }
     return {
         "question": f"Với QuickSort phân hoạch Lomuto trên mảng {arr} (chọn pivot = {pivot_val} ở cuối), sau phân hoạch đầu tiên pivot đứng ở chỉ số nào?",
         "options": options,
@@ -333,13 +398,16 @@ def suggest_scene_checkpoint(
     llm_provider: str = "unknown",
     course_id: str | None = None,
     prefer_llm: bool = False,
+    language: str = "vi",
 ) -> tuple[dict[str, Any], str]:
     """Gợi ý checkpoint cho 1 cảnh cụ thể. Ưu tiên template thuật toán nếu khớp, ngược lại gọi LLM."""
+    is_en = str(language or "vi").strip().lower().startswith("en")
     visual_mode = str(scene.get("visual_mode") or "SLIDE_STATIC").strip().upper()
     if visual_mode == "MANIM_TEMPLATE" and not prefer_llm:
         tpl_cp = build_template_checkpoint(
             scene.get("manim_template"),
             scene.get("manim_params") if isinstance(scene.get("manim_params"), dict) else None,
+            language="en" if is_en else "vi",
         )
         if tpl_cp is not None:
             return tpl_cp, "TEMPLATE"
@@ -347,19 +415,40 @@ def suggest_scene_checkpoint(
     if llm_client is None:
         raise ValueError("Chưa cấu hình mô hình AI để gợi ý điểm dừng cho cảnh slide.")
 
-    topic_line = f"Chủ đề bài học: {topic.strip()}\n" if topic and topic.strip() else ""
-    user_prompt = (
-        f"{topic_line}"
-        "Hãy tạo **1 Điểm dừng dự đoán (In-Video Checkpoint)** gắn ngay cuối cảnh bài giảng sau để "
-        "người học tự suy đoán hoặc kiểm tra nhanh hiểu bài trước khi xem tiếp (không tính điểm).\n\n"
-        f"{_scene_prompt_block(0, scene)}\n\n"
-        "YÊU CẦU:\n"
-        "- Viết hoàn toàn bằng tiếng Việt tự nhiên (giữ thuật ngữ chuyên ngành/ký hiệu kỹ thuật).\n"
-        "- Câu hỏi gắn trực tiếp với ý vừa giảng hoặc gợi mở bước suy luận tiếp theo, KHÔNG hỏi ngoài nội dung cảnh.\n"
-        "- 3 hoặc 4 phương án ngắn gọn, khác nhau rõ ràng, chỉ 1 đáp án đúng nhất (`correct_index` 0-based).\n"
-        "- `explanation`: 1–2 câu giải thích ngắn gọn lý do đúng ngay khi người học chọn xong.\n\n"
-        'Trả về ĐÚNG JSON: {"question":"...","options":["...","...","..."],"correct_index":0,"explanation":"..."}'
-    )
+    if is_en:
+        topic_line = f"Lesson topic: {topic.strip()}\n" if topic and topic.strip() else ""
+        user_prompt = (
+            f"{topic_line}"
+            "Create **1 ungraded In-Video Prediction Checkpoint** placed at the end of this lecture scene so "
+            "learners predict or check comprehension before continuing.\n\n"
+            f"{_scene_prompt_block(0, scene)}\n\n"
+            "REQUIREMENTS:\n"
+            "- Write 100% in natural, concise English (even if the scene text contains Vietnamese).\n"
+            "- Ground the question strictly in this scene's concepts—do NOT introduce external facts.\n"
+            "- Provide 3 or 4 distinct concise options and exactly 1 best answer (`correct_index` 0-based).\n"
+            "- `explanation`: 1–2 concise sentences explaining why the answer is right.\n\n"
+            'Return STRICT JSON: {"question":"...","options":["...","...","..."],"correct_index":0,"explanation":"..."}'
+        )
+        sys_prompt = json_system(
+            "You are an English-speaking university lecturer creating a concise in-video prediction checkpoint strictly grounded in the scene content."
+        )
+    else:
+        topic_line = f"Chủ đề bài học: {topic.strip()}\n" if topic and topic.strip() else ""
+        user_prompt = (
+            f"{topic_line}"
+            "Hãy tạo **1 Điểm dừng dự đoán (In-Video Checkpoint)** gắn ngay cuối cảnh bài giảng sau để "
+            "người học tự suy đoán hoặc kiểm tra nhanh hiểu bài trước khi xem tiếp (không tính điểm).\n\n"
+            f"{_scene_prompt_block(0, scene)}\n\n"
+            "YÊU CẦU:\n"
+            "- Viết hoàn toàn bằng tiếng Việt có dấu đầy đủ chuẩn UTF-8 (giữ thuật ngữ chuyên ngành/ký hiệu kỹ thuật).\n"
+            "- Câu hỏi gắn trực tiếp với ý vừa giảng hoặc gợi mở bước suy luận tiếp theo, KHÔNG hỏi ngoài nội dung cảnh.\n"
+            "- 3 hoặc 4 phương án ngắn gọn, khác nhau rõ ràng, chỉ 1 đáp án đúng nhất (`correct_index` 0-based).\n"
+            "- `explanation`: 1–2 câu giải thích ngắn gọn lý do đúng ngay khi người học chọn xong.\n\n"
+            'Trả về ĐÚNG JSON: {"question":"...","options":["...","...","..."],"correct_index":0,"explanation":"..."}'
+        )
+        sys_prompt = json_system(
+            "You are a Vietnamese university lecturer creating a concise in-video prediction checkpoint strictly grounded in the scene content."
+        )
     started = time.monotonic()
     trace_id = str(uuid.uuid4())
     total_usage = LLMUsage()
@@ -371,9 +460,7 @@ def suggest_scene_checkpoint(
     res = generate_structured_payload(
         llm_client=llm_client,
         prompt=user_prompt,
-        system=json_system(
-            "You are a Vietnamese university lecturer creating a concise in-video prediction checkpoint strictly grounded in the scene content."
-        ),
+        system=sys_prompt,
         schema_model=_CheckpointSchema,
         repair_schema_name="SceneCheckpoint",
         on_usage=_on_usage,
@@ -403,11 +490,13 @@ def suggest_script_checkpoints(
     metadata_store: Any = None,
     llm_provider: str = "unknown",
     course_id: str | None = None,
+    language: str = "vi",
 ) -> list[dict[str, Any]]:
     """
     Gợi ý tự động 1–2 điểm dừng dự đoán cho toàn bộ kịch bản (tính cả video đã render sẵn).
     Ưu tiên các cảnh giữa bài; dùng logic thuật toán cho `MANIM_TEMPLATE` và gọi LLM cho cảnh slide.
     """
+    is_en = str(language or "vi").strip().lower().startswith("en")
     n = len(scenes)
     cap = max(1, min(3, int(max_checkpoints or 2)))
     if n <= 1:
@@ -424,6 +513,7 @@ def suggest_script_checkpoints(
             tpl_cp = build_template_checkpoint(
                 sc.get("manim_template"),
                 sc.get("manim_params") if isinstance(sc.get("manim_params"), dict) else None,
+                language="en" if is_en else "vi",
             )
             if tpl_cp is not None:
                 results[idx] = {
@@ -444,19 +534,39 @@ def suggest_script_checkpoints(
             scenes_block = "\n\n".join(
                 _scene_prompt_block(idx, scenes[idx]) for idx in llm_candidates
             )
-            topic_line = f"Chủ đề bài học: {topic.strip()}\n" if topic and topic.strip() else ""
             valid_idx_str = ", ".join(str(i) for i in llm_candidates)
-            user_prompt = (
-                f"{topic_line}"
-                f"Kịch bản có các cảnh giữa bài sau (chỉ được chọn `scene_index` trong [{valid_idx_str}]):\n\n"
-                f"{scenes_block}\n\n"
-                f"YÊU CẦU: Chọn đúng {min(remaining, len(llm_candidates))} cảnh quan trọng nhất để đặt "
-                "Điểm dừng dự đoán (In-Video Checkpoint — không tính điểm).\n"
-                "- Mỗi checkpoint viết bằng tiếng Việt tự nhiên, giữ nguyên thuật ngữ/ký hiệu từ cảnh.\n"
-                "- Gồm `question`, 3–4 `options` ngắn gọn khác nhau, `correct_index` (0-based), `explanation` 1–2 câu.\n"
-                "- Bám sát nội dung cảnh, KHÔNG bịa thêm số liệu/kiến thức ngoài kịch bản.\n\n"
-                'Trả về ĐÚNG JSON: {"checkpoints":[{"scene_index":1,"checkpoint":{"question":"...","options":["...","...","..."],"correct_index":0,"explanation":"..."}}]}'
-            )
+            if is_en:
+                topic_line = f"Lesson topic: {topic.strip()}\n" if topic and topic.strip() else ""
+                user_prompt = (
+                    f"{topic_line}"
+                    f"Mid-lesson candidate scenes (choose `scene_index` strictly from [{valid_idx_str}]):\n\n"
+                    f"{scenes_block}\n\n"
+                    f"REQUIREMENTS: Choose the {min(remaining, len(llm_candidates))} most informative scene(s) for "
+                    "ungraded In-Video Prediction Checkpoints.\n"
+                    "- Write ALL fields (`question`, `options`, `explanation`) in 100% natural English.\n"
+                    "- Include `question`, 3–4 distinct concise `options`, 0-based `correct_index`, and 1–2 sentence `explanation`.\n"
+                    "- Stay strictly grounded in the scene content without adding external facts.\n\n"
+                    'Return STRICT JSON: {"checkpoints":[{"scene_index":1,"checkpoint":{"question":"...","options":["...","...","..."],"correct_index":0,"explanation":"..."}}]}'
+                )
+                sys_prompt = json_system(
+                    "You are an English-speaking university lecturer selecting optimal mid-video prediction checkpoints grounded in the lecture script."
+                )
+            else:
+                topic_line = f"Chủ đề bài học: {topic.strip()}\n" if topic and topic.strip() else ""
+                user_prompt = (
+                    f"{topic_line}"
+                    f"Kịch bản có các cảnh giữa bài sau (chỉ được chọn `scene_index` trong [{valid_idx_str}]):\n\n"
+                    f"{scenes_block}\n\n"
+                    f"YÊU CẦU: Chọn đúng {min(remaining, len(llm_candidates))} cảnh quan trọng nhất để đặt "
+                    "Điểm dừng dự đoán (In-Video Checkpoint — không tính điểm).\n"
+                    "- Mỗi checkpoint viết bằng tiếng Việt có dấu đầy đủ chuẩn UTF-8, giữ nguyên thuật ngữ/ký hiệu từ cảnh.\n"
+                    "- Gồm `question`, 3–4 `options` ngắn gọn khác nhau, `correct_index` (0-based), `explanation` 1–2 câu.\n"
+                    "- Bám sát nội dung cảnh, KHÔNG bịa thêm số liệu/kiến thức ngoài kịch bản.\n\n"
+                    'Trả về ĐÚNG JSON: {"checkpoints":[{"scene_index":1,"checkpoint":{"question":"...","options":["...","...","..."],"correct_index":0,"explanation":"..."}}]}'
+                )
+                sys_prompt = json_system(
+                    "You are a Vietnamese university lecturer selecting optimal mid-video prediction checkpoints grounded in the lecture script."
+                )
             started = time.monotonic()
             trace_id = str(uuid.uuid4())
             total_usage = LLMUsage()
@@ -468,9 +578,7 @@ def suggest_script_checkpoints(
             res = generate_structured_payload(
                 llm_client=llm_client,
                 prompt=user_prompt,
-                system=json_system(
-                    "You are a Vietnamese university lecturer selecting optimal mid-video prediction checkpoints grounded in the lecture script."
-                ),
+                system=sys_prompt,
                 schema_model=_BatchCheckpointPayload,
                 repair_schema_name="BatchSceneCheckpoints",
                 on_usage=_on_usage,

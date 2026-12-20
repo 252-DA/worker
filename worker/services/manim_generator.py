@@ -198,6 +198,7 @@ class ManimGenerationRequest:
     resolution: tuple[int, int] = (1280, 720)
     fps: int = 25
     course_id: str | None = None
+    language: str = "vi"
 
 
 @dataclass(frozen=True)
@@ -1536,14 +1537,48 @@ def sanitize_mapreduce_lines(params: dict[str, Any] | None = None) -> list[str]:
 def render_reservoir_sampling_template(params: dict[str, Any] | None = None) -> str:
     """Sinh code Manim cho Reservoir Sampling (Luồng dữ liệu -> Hộp mẫu kích thước cố định k)."""
     params = params or {}
+    is_en = str(params.get("language") or "vi").strip().lower().startswith("en")
     k, stream_items, replace_slot = sanitize_reservoir_params(params)
-    title_text = str(params.get("title") or f"Reservoir Sampling — Luồng dữ liệu & Hộp {k} ô")[:60]
+    default_title = (
+        f"Reservoir Sampling — Data Stream & {k}-Slot Box"
+        if is_en
+        else f"Reservoir Sampling — Luồng dữ liệu & Hộp {k} ô"
+    )
+    title_text = str(params.get("title") or default_title)[:60]
     pace = _sanitize_pace(params.get("pace"), default=1.0)
     prelude = _template_preamble(
         arr=list(range(k)),
         pace=pace,
         params=params,
         default_focus={2, 4},
+    )
+    lane_label_str = "Data stream:" if is_en else "Luồng dữ liệu:"
+    box_title_str = f"Fixed reservoir (s = {k} slots)" if is_en else f"Hộp mẫu cố định (s = {k} ô)"
+    b0_str = f"Infinite stream, yet memory holds exactly {k} items!" if is_en else f"Luồng vô hạn nhưng bộ nhớ chỉ giữ đúng {k} phần tử!"
+    legend_str = "Incoming item" if is_en else "Luồng vào"
+    b1_str = f"Step 1: Fill the reservoir with the first {k} items" if is_en else f"Bước 1: Đưa {k} phần tử đầu tiên vào lấp đầy hộp mẫu"
+    b2_tmpl = (
+        f"[Focus] Item {{next_lbl}} arrives (n = {k + 1}): keep with odds {k}/{k + 1}"
+        if is_en
+        else f"[Trọng tâm] Phần tử {{next_lbl}} tới (n = {k + 1}): giữ với xác suất {k}/{k + 1}"
+    )
+    prob_keep_str = "P(keep)" if is_en else "P(giữ)"
+    b3_str = (
+        "[Fast-forward] As n grows to 100 then 1000, s/n shrinks but stays > 0"
+        if is_en
+        else "[Tua nhanh] Khi n tăng tới 100 rồi 1000, thanh s/n thu nhỏ dần nhưng > 0"
+    )
+    b4_str = (
+        "[Focus] Track 1 item inside the reservoir at step n + 1"
+        if is_en
+        else "[Trọng tâm] Theo dõi 1 phần tử trong hộp ở bước n + 1"
+    )
+    f1_str = f"In box: {k}/n" if is_en else f"Đang ở trong hộp: {k}/n"
+    f2_str = "× Survives step n+1: n/(n+1)" if is_en else "× Sống sót qua bước n+1: n/(n+1)"
+    b5_str = (
+        f"Done: Every item in the stream shares equal odds {k}/n"
+        if is_en
+        else f"Hoàn tất: Mọi phần tử trong luồng đều có xác suất {k}/n"
     )
 
     return prelude + f'''
@@ -1564,7 +1599,7 @@ def render_reservoir_sampling_template(params: dict[str, Any] | None = None) -> 
         # Làn luồng dữ liệu phía trên (y = 1.38)
         stream_y = 1.38
         lane = Line(np.array([-5.8, stream_y - 0.44, 0]), np.array([3.6, stream_y - 0.44, 0]), color=STROKE_DEFAULT, stroke_width=2.0)
-        lane_lbl = Text("Luồng dữ liệu:", font_size=20, weight=BOLD, color=TEXT_MUTED).move_to(np.array([-5.0, stream_y + 0.42, 0]))
+        lane_lbl = Text({lane_label_str!r}, font_size=20, weight=BOLD, color=TEXT_MUTED).move_to(np.array([-5.0, stream_y + 0.42, 0]))
         counter_rect = RoundedRectangle(width=2.3, height=0.68, corner_radius=0.12, fill_color=PILL_BG, fill_opacity=1.0, stroke_color=STROKE_COMPARE, stroke_width=2.4).move_to(np.array([4.9, stream_y, 0]))
         counter_txt = Text("n = 0", font_size=24, weight=BOLD, color=STROKE_COMPARE).move_to(counter_rect.get_center())
 
@@ -1588,7 +1623,7 @@ def render_reservoir_sampling_template(params: dict[str, Any] | None = None) -> 
 
         outer_w = K * step_x + 0.6
         reservoir_frame = RoundedRectangle(width=outer_w, height=1.75, corner_radius=0.18, fill_color=PILL_BG, fill_opacity=0.65, stroke_color=STROKE_DEFAULT, stroke_width=2.4).move_to(np.array([0.0, box_y - 0.05, 0.0]))
-        reservoir_title = Text(f"Hộp mẫu cố định (s = {{K}} ô)", font_size=20, weight=BOLD, color=TEXT_PRIMARY).next_to(reservoir_frame, UP, buff=0.10)
+        reservoir_title = Text({box_title_str!r}, font_size=20, weight=BOLD, color=TEXT_PRIMARY).next_to(reservoir_frame, UP, buff=0.10)
 
         slots = []
         slot_idx_lbls = VGroup()
@@ -1598,8 +1633,8 @@ def render_reservoir_sampling_template(params: dict[str, Any] | None = None) -> 
             slots.append(r)
             slot_idx_lbls.add(Text(f"[{{i}}]", font_size=17, color=TEXT_MUTED).next_to(r, DOWN, buff=0.10))
 
-        banner = make_banner(f"Luồng vô hạn nhưng bộ nhớ chỉ giữ đúng {{K}} phần tử!", STROKE_ACTIVE)
-        legend = make_legend("Luồng vào")
+        banner = make_banner({b0_str!r}, STROKE_ACTIVE)
+        legend = make_legend({legend_str!r})
 
         # Bước 0: Giới thiệu làn luồng & hộp rỗng
         s0 = step_scale(0, 1.4 * P, P)
@@ -1621,7 +1656,7 @@ def render_reservoir_sampling_template(params: dict[str, Any] | None = None) -> 
 
         # Bước 1: Đưa K phần tử đầu tiên vào hộp (giữ hết) - gộp batch để render nhanh
         s1 = step_scale(1, 2.4 * P, P)
-        b1 = make_banner(f"Bước 1: Đưa {{K}} phần tử đầu tiên vào lấp đầy hộp mẫu", STROKE_SORTED)
+        b1 = make_banner({b1_str!r}, STROKE_SORTED)
         pills = [make_stream_pill(stream_labels[i], -3.5 + i * 1.15, BG_ACTIVE, STROKE_ACTIVE) for i in range(K)]
         play_t(FadeOut(banner), FadeIn(b1), FadeIn(VGroup(*pills)), run_time=0.45 * s1)
         banner = b1
@@ -1648,7 +1683,7 @@ def render_reservoir_sampling_template(params: dict[str, Any] | None = None) -> 
         s2 = step_scale(2, 3.2 * P, 1.05 * P)
         next_lbl = stream_labels[K]
         arriving = make_stream_pill(next_lbl, 1.9, BG_ACTIVE, STROKE_ACTIVE)
-        b2 = make_banner(f"[Trọng tâm] Phần tử {{next_lbl}} tới (n = {{K + 1}}): giữ với xác suất {{K}}/{{K + 1}}", STROKE_ACTIVE)
+        b2 = make_banner(f{b2_tmpl!r}, STROKE_ACTIVE)
         cnt_k1 = Text(f"n = {{K + 1}}", font_size=24, weight=BOLD, color=STROKE_ACTIVE).move_to(counter_rect.get_center())
 
         bar_y = -2.12
@@ -1658,7 +1693,7 @@ def render_reservoir_sampling_template(params: dict[str, Any] | None = None) -> 
         fill_w1 = max(0.25, bar_max_w * ratio_1)
         bar_fill = RoundedRectangle(width=fill_w1, height=0.36, corner_radius=0.08, fill_color=BG_ACTIVE, fill_opacity=1.0, stroke_width=0.0).align_to(bar_bg, LEFT).shift(RIGHT * 0.03)
         bar_fill.set_y(bar_y)
-        prob_txt = Text(f"P(giữ) = {{K}}/{{K + 1}} ≈ {{int(round(ratio_1 * 100))}}%", font_size=21, weight=BOLD, color=STROKE_ACTIVE).next_to(bar_bg, RIGHT, buff=0.28)
+        prob_txt = Text(f"{prob_keep_str} = {{K}}/{{K + 1}} ≈ {{int(round(ratio_1 * 100))}}%", font_size=21, weight=BOLD, color=STROKE_ACTIVE).next_to(bar_bg, RIGHT, buff=0.28)
         play_t(
             FadeOut(banner), FadeIn(b2),
             FadeIn(arriving), FadeOut(counter_txt), FadeIn(cnt_k1),
@@ -1694,13 +1729,13 @@ def render_reservoir_sampling_template(params: dict[str, Any] | None = None) -> 
 
         # Bước 3 (Tua nhanh): n chạy tới 100 rồi 1000, thanh xác suất thu nhỏ dần nhưng > 0
         s3 = step_scale(3, 1.8 * P, 0.45 * P if FAST_FORWARD else 0.85 * P)
-        b3 = make_banner("[Tua nhanh] Khi n tăng tới 100 rồi 1000, thanh s/n thu nhỏ dần nhưng > 0", STROKE_COMPARE)
+        b3 = make_banner({b3_str!r}, STROKE_COMPARE)
         for step_idx_big, (n_big, swap_slot, lbl_big) in enumerate(((100, (replace_idx + 1) % K, stream_labels[min(K + 1, len(stream_labels) - 1)]), (1000, (replace_idx + 2) % K, "T1000"))):
             r_big = K / float(n_big)
             w_big = max(0.14, bar_max_w * r_big)
             new_bar = RoundedRectangle(width=w_big, height=0.36, corner_radius=0.06, fill_color=BG_COMPARE, fill_opacity=1.0, stroke_width=0.0).align_to(bar_bg, LEFT).shift(RIGHT * 0.03)
             new_bar.set_y(bar_y)
-            new_pt = Text(f"P(giữ) = {{K}}/{{n_big}}", font_size=21, weight=BOLD, color=STROKE_COMPARE).next_to(bar_bg, RIGHT, buff=0.28)
+            new_pt = Text(f"{prob_keep_str} = {{K}}/{{n_big}}", font_size=21, weight=BOLD, color=STROKE_COMPARE).next_to(bar_bg, RIGHT, buff=0.28)
             new_cnt = Text(f"n = {{n_big}}", font_size=24, weight=BOLD, color=STROKE_COMPARE).move_to(counter_rect.get_center())
             repl_txt = Text(lbl_big[:5], font_size=21, weight=BOLD, color=TEXT_PRIMARY).move_to(slot_pos(swap_slot))
             slots[swap_slot].set_fill(BG_ACTIVE).set_stroke(STROKE_ACTIVE, width=3.2)
@@ -1720,14 +1755,14 @@ def render_reservoir_sampling_template(params: dict[str, Any] | None = None) -> 
 
         # Bước 4 (Trọng tâm): Chứng minh công bằng từng thừa số tại chỗ thanh xác suất cũ
         s4 = step_scale(4, 2.8 * P, P)
-        b4 = make_banner("[Trọng tâm] Theo dõi 1 phần tử trong hộp ở bước n + 1", STROKE_ACTIVE)
+        b4 = make_banner({b4_str!r}, STROKE_ACTIVE)
         play_t(FadeOut(banner), FadeIn(b4), FadeOut(bar_bg), FadeOut(bar_fill), FadeOut(prob_txt), run_time=0.40 * s4)
         banner = b4
         focus_i = 0
         slots[focus_i].set_fill(BG_ACTIVE).set_stroke(STROKE_ACTIVE, width=4.0)
 
-        f1 = Text(f"Đang ở trong hộp: {{K}}/n", font_size=23, weight=BOLD, color=STROKE_COMPARE).move_to(np.array([-3.2, bar_y, 0]))
-        f2 = Text("× Sống sót qua bước n+1: n/(n+1)", font_size=23, weight=BOLD, color=STROKE_ACTIVE).next_to(f1, RIGHT, buff=0.22)
+        f1 = Text({f1_str!r}, font_size=23, weight=BOLD, color=STROKE_COMPARE).move_to(np.array([-3.2, bar_y, 0]))
+        f2 = Text({f2_str!r}, font_size=23, weight=BOLD, color=STROKE_ACTIVE).next_to(f1, RIGHT, buff=0.22)
         f3 = Text(f"= {{K}}/(n+1)", font_size=25, weight=BOLD, color=STROKE_SORTED).next_to(f2, RIGHT, buff=0.22)
         fg = VGroup(f1, f2, f3)
         if fg.width > 12.2:
@@ -1740,7 +1775,7 @@ def render_reservoir_sampling_template(params: dict[str, Any] | None = None) -> 
         # Bước 5: Chốt kết quả công bằng K/n
         s5 = step_scale(5, 1.5 * P, P)
         slots[focus_i].set_fill(BG_SORTED).set_stroke(STROKE_SORTED, width=3.2)
-        b5 = make_banner(f"Hoàn tất: Mọi phần tử trong luồng đều có xác suất {{K}}/n", STROKE_SORTED)
+        b5 = make_banner({b5_str!r}, STROKE_SORTED)
         play_t(FadeOut(banner), FadeIn(b5), *[Indicate(s, color=STROKE_SORTED, scale_factor=1.06) for s in slots], run_time=0.65 * s5)
         finish_step(5, 1.0 * P)
 '''
@@ -1749,8 +1784,14 @@ def render_reservoir_sampling_template(params: dict[str, Any] | None = None) -> 
 def render_mapreduce_flow_template(params: dict[str, Any] | None = None) -> str:
     """Sinh code Manim cho MapReduce WordCount (INPUT -> MAP -> SHUFFLE -> REDUCE vẽ dần theo lời)."""
     params = params or {}
+    is_en = str(params.get("language") or "vi").strip().lower().startswith("en")
     lines = sanitize_mapreduce_lines(params)
-    title_text = str(params.get("title") or "MapReduce — Dòng dữ liệu qua Map, Shuffle & Reduce")[:60]
+    default_title = (
+        "MapReduce — Data Flow through Map, Shuffle & Reduce"
+        if is_en
+        else "MapReduce — Dòng dữ liệu qua Map, Shuffle & Reduce"
+    )
+    title_text = str(params.get("title") or default_title)[:60]
     pace = _sanitize_pace(params.get("pace"), default=1.0)
     prelude = _template_preamble(
         arr=list(range(len(lines))),
@@ -1770,6 +1811,22 @@ def render_mapreduce_flow_template(params: dict[str, Any] | None = None) -> str:
 
     groups_list = sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:4]
     hot_word = groups_list[0][0] if groups_list else "spark"
+
+    line_word = "Line" if is_en else "Dòng"
+    mr_b0 = "Input data partitioned into splits" if is_en else "Dữ liệu chia thành từng mảnh đầu vào (Splits)"
+    mr_leg = "Shuffle / Group" if is_en else "Shuffle / Gom"
+    mr_b1 = "MAP step: split each line into (word, 1) pairs" if is_en else "Bước MAP: Tách từng dòng thành các cặp (từ, 1)"
+    mr_b2 = (
+        f"[Focus] SHUFFLE: group all pairs sharing key '{hot_word}' together"
+        if is_en
+        else f"[Trọng tâm] SHUFFLE: Gom mọi cặp có cùng khóa '{hot_word}' về 1 chỗ"
+    )
+    mr_b3 = "REDUCE step: sum the values list for each key" if is_en else "Bước REDUCE: Cộng dồn danh sách giá trị của từng khóa"
+    mr_b4 = (
+        "Done: Input → Map → Shuffle by key → Reduce sum"
+        if is_en
+        else "Hoàn tất MapReduce: Input → Map → Shuffle gom khóa → Reduce tổng"
+    )
 
     return prelude + f'''
         input_lines = {lines!r}
@@ -1806,10 +1863,10 @@ def render_mapreduce_flow_template(params: dict[str, Any] | None = None) -> str:
         h_in = stage_header(0, "1. INPUT", BG_DEFAULT, STROKE_DEFAULT)
         in_cards = []
         for idx, ln in enumerate(input_lines):
-            card = make_pill(f"Dòng {{idx + 1}}: {{ln}}", col_x[0], 0.65 - idx * 1.15, w=2.5, h=0.78, fc=PILL_BG, sc=STROKE_DEFAULT)
+            card = make_pill(f"{line_word} {{idx + 1}}: {{ln}}", col_x[0], 0.65 - idx * 1.15, w=2.5, h=0.78, fc=PILL_BG, sc=STROKE_DEFAULT)
             in_cards.append(card)
-        banner = make_banner("Dữ liệu chia thành từng mảnh đầu vào (Splits)", STROKE_COMPARE)
-        legend = make_legend("Shuffle / Gom")
+        banner = make_banner({mr_b0!r}, STROKE_COMPARE)
+        legend = make_legend({mr_leg!r})
 
         s0 = step_scale(0, 1.5 * P, P)
         play_t(FadeIn(title), FadeIn(banner), FadeIn(h_in), FadeIn(VGroup(*in_cards)), FadeIn(legend), run_time=0.95 * s0)
@@ -1819,7 +1876,7 @@ def render_mapreduce_flow_template(params: dict[str, Any] | None = None) -> str:
         s1 = step_scale(1, 2.5 * P, P)
         arr_1 = Arrow(np.array([col_x[0] + 1.18, hdr_y, 0]), np.array([col_x[1] - 1.18, hdr_y, 0]), buff=0.06, color=STROKE_COMPARE, stroke_width=3.5)
         h_map = stage_header(1, "2. MAP", BG_COMPARE, STROKE_COMPARE)
-        b1 = make_banner("Bước MAP: Tách từng dòng thành các cặp (từ, 1)", STROKE_COMPARE)
+        b1 = make_banner({mr_b1!r}, STROKE_COMPARE)
         play_t(FadeOut(banner), FadeIn(b1), GrowArrow(arr_1), FadeIn(h_map), run_time=0.50 * s1)
         banner = b1
 
@@ -1838,7 +1895,7 @@ def render_mapreduce_flow_template(params: dict[str, Any] | None = None) -> str:
         s2 = step_scale(2, 3.2 * P, 1.05 * P)
         arr_2 = Arrow(np.array([col_x[1] + 1.18, hdr_y, 0]), np.array([col_x[2] - 1.18, hdr_y, 0]), buff=0.06, color=STROKE_ACTIVE, stroke_width=3.5)
         h_shf = stage_header(2, "3. SHUFFLE", BG_ACTIVE, STROKE_ACTIVE)
-        b2 = make_banner(f"[Trọng tâm] SHUFFLE: Gom mọi cặp có cùng khóa '{{hot_word}}' về 1 chỗ", STROKE_ACTIVE)
+        b2 = make_banner({mr_b2!r}, STROKE_ACTIVE)
         play_t(FadeOut(banner), FadeIn(b2), GrowArrow(arr_2), FadeIn(h_shf), run_time=0.50 * s2)
         banner = b2
 
@@ -1863,7 +1920,7 @@ def render_mapreduce_flow_template(params: dict[str, Any] | None = None) -> str:
         s3 = step_scale(3, 2.2 * P, P)
         arr_3 = Arrow(np.array([col_x[2] + 1.18, hdr_y, 0]), np.array([col_x[3] - 1.18, hdr_y, 0]), buff=0.06, color=STROKE_SORTED, stroke_width=3.5)
         h_red = stage_header(3, "4. REDUCE", BG_SORTED, STROKE_SORTED)
-        b3 = make_banner("Bước REDUCE: Cộng dồn danh sách giá trị của từng khóa", STROKE_SORTED)
+        b3 = make_banner({mr_b3!r}, STROKE_SORTED)
         play_t(FadeOut(banner), FadeIn(b3), GrowArrow(arr_3), FadeIn(h_red), run_time=0.48 * s3)
         banner = b3
 
@@ -1876,7 +1933,7 @@ def render_mapreduce_flow_template(params: dict[str, Any] | None = None) -> str:
 
         # Bước 4: Chốt toàn bộ luồng dữ liệu
         s4 = step_scale(4, 1.5 * P, P)
-        b4 = make_banner("Hoàn tất MapReduce: Input → Map → Shuffle gom khóa → Reduce tổng", STROKE_SORTED)
+        b4 = make_banner({mr_b4!r}, STROKE_SORTED)
         play_t(FadeOut(banner), FadeIn(b4), run_time=0.40 * s4)
         play_t(*[Indicate(p, color=STROKE_SORTED, scale_factor=1.06) for p in red_pills], run_time=0.55 * s4)
         finish_step(4, 1.0 * P)
@@ -2224,6 +2281,21 @@ class ManimGenerator:
             logger.warning("manim_generator.usage_log_exception", error=str(exc))
 
     def _build_initial_prompt(self, request: ManimGenerationRequest) -> str:
+        is_en = str(request.language or "vi").strip().lower().startswith("en")
+        if is_en:
+            bullets_str = "\n".join(f"- {b}" for b in request.bullets) if request.bullets else "(None)"
+            return (
+                f"Write a standalone Manim scene script visualizing the following lecture scene:\n"
+                f"- Scene title: {request.title}\n"
+                f"- Target audio duration: {request.target_duration_seconds:.1f} seconds\n"
+                f"- Key bullets:\n{bullets_str}\n"
+                f"- Narration:\n{request.narration}\n\n"
+                f"LANGUAGE REQUIREMENT (STRICT):\n"
+                f"- **Write 100% of ALL on-screen `Text(...)` labels, title, status banners, annotations, and bottom color legend in clear, natural English** "
+                f"(e.g. 'Active / Pivot', 'Comparing', 'Sorted / Done' — ZERO Vietnamese text on screen).\n"
+                f"- Animate step-by-step data/algorithm state transitions matching the narration, "
+                f"total duration approximately {request.target_duration_seconds:.1f} seconds, class name `GeneratedScene`."
+            )
         bullets_str = "\n".join(f"- {b}" for b in request.bullets) if request.bullets else "(Không có)"
         return (
             f"Hãy viết script Manim minh họa trực quan cho cảnh bài giảng sau:\n"
@@ -2231,7 +2303,9 @@ class ManimGenerator:
             f"- Thời lượng audio mục tiêu: {request.target_duration_seconds:.1f} giây\n"
             f"- Các ý chính (bullets):\n{bullets_str}\n"
             f"- Lời giảng (narration):\n{request.narration}\n\n"
-            f"Yêu cầu: Trực quan hóa từng bước biến đổi dữ liệu/cấu trúc khớp với lời giảng, "
+            f"YÊU CẦU NGÔN NGỮ (BẮT BUỘC):\n"
+            f"- Toàn bộ tiêu đề, nhãn trạng thái, chú thích màu và chữ `Text(...)` trên màn hình viết bằng **tiếng Việt có dấu đầy đủ (chuẩn UTF-8)** (giữ nguyên thuật ngữ kỹ thuật như Binary Search, BFS, Queue, Stack, Pivot).\n"
+            f"- Trực quan hóa từng bước biến đổi dữ liệu/cấu trúc khớp với lời giảng, "
             f"tổng thời lượng animation khoảng {request.target_duration_seconds:.1f} giây, "
             f"đặt tên lớp là `GeneratedScene`."
         )
@@ -2244,12 +2318,21 @@ class ManimGenerator:
         error_feedback: str,
         attempt: int,
     ) -> str:
+        is_en = str(request.language or "vi").strip().lower().startswith("en")
+        if is_en:
+            return (
+                f"Attempt {attempt - 1} generating Manim code for scene '{request.title}' failed.\n"
+                f"ERROR DETAILS:\n```\n{error_feedback[:1500]}\n```\n\n"
+                f"BROKEN SOURCE CODE:\n```python\n{broken_code}\n```\n\n"
+                f"Fix the error completely and return the full Python file "
+                f"(class `GeneratedScene`, no LaTeX/MathTex, follow VGroup rules, keep ALL on-screen `Text(...)` labels in English)."
+            )
         return (
             f"Lần thử {attempt - 1} sinh code Manim cho cảnh '{request.title}' đã bị lỗi.\n"
             f"THÔNG BÁO LỖI:\n```\n{error_feedback[:1500]}\n```\n\n"
             f"MÃ NGUỒN BỊ LỖI:\n```python\n{broken_code}\n```\n\n"
             f"Hãy sửa triệt để lỗi trên và trả về toàn bộ file Python hoàn chỉnh "
-            f"(lớp `GeneratedScene`, không dùng LaTeX/MathTex, không vi phạm quy tắc VGroup)."
+            f"(lớp `GeneratedScene`, không dùng LaTeX/MathTex, không vi phạm quy tắc VGroup, giữ chữ `Text(...)` tiếng Việt có dấu UTF-8)."
         )
 
     async def _render_manim_subprocess(

@@ -15,10 +15,41 @@ from document_chunk.shared.logger import get_logger
 logger = get_logger(__name__)
 
 
-def normalize_for_tts(text: str) -> str:
-    """Chuyển các từ viết tắt và ký hiệu sang văn nói tiếng Việt tự nhiên để TTS đọc mượt."""
+def normalize_for_tts(text: str, lang: str = "vi") -> str:
+    """Chuyển các từ viết tắt và ký hiệu sang văn nói tự nhiên ('vi' hoặc 'en') để TTS đọc mượt."""
     if not text:
         return ""
+
+    is_en = str(lang or "vi").strip().lower().startswith("en")
+    if is_en:
+        replacements = [
+            # Operators & Math symbols (do NOT touch English words like AI, ML, max, min, th)
+            (r"->|→", " leads to "),
+            (r"<-|←", " comes from "),
+            (r"=>|⇒", " implies "),
+            (r"<=>|⇔", " is equivalent to "),
+            (r">=", " greater than or equal to "),
+            (r"<=", " less than or equal to "),
+            (r"!=", " not equal to "),
+            (r"≠", " not equal to "),
+            (r"==", " equals "),
+            (r"=", " equals "),
+            (r"\+", " plus "),
+            (r"%", " percent "),
+            # Big-O complexity
+            (r"\bO\s*\(\s*1\s*\)", "O of 1"),
+            (r"\bO\s*\(\s*N\s+log\s+N\s*\)", "O of N log N"),
+            (r"\bO\s*\(\s*N\s*\^\s*2\s*\)", "O of N squared"),
+            (r"\bO\s*\(\s*N\s*2\s*\)", "O of N squared"),
+            (r"\bO\s*\(\s*N\s*\)", "O of N"),
+            (r"\bO\s*\(\s*log\s+N\s*\)", "O of log N"),
+            (r"\bO\s*\(([^)]+)\)", r"O of \1"),
+            (r"\blog2\s*N\b", "log base 2 of N"),
+        ]
+        res = text
+        for pattern, repl in replacements:
+            res = re.sub(pattern, repl, res, flags=re.IGNORECASE)
+        return re.sub(r"\s+", " ", res).strip()
 
     replacements = [
         # Viết tắt sư phạm & học thuật

@@ -116,7 +116,76 @@ def video_script_generation(
     max_scenes: int = 8,
     min_words: int = 40,
     max_words: int = 110,
+    language: str = "vi",
 ) -> Prompt:
+    is_en = str(language or "vi").strip().lower().startswith("en")
+    neighbor_block = (
+        "\n".join(f"- {t}" for t in neighbor_topics)
+        if neighbor_topics
+        else ("(none)" if is_en else "(không có)")
+    )
+    if is_en:
+        sparse_note = (
+            "\nNote: These pages are sparse or visual-heavy; keep scene count concise and stay strictly grounded "
+            "in the slide text—do NOT pad with repetitive scenes or invent facts.\n"
+            if low_text
+            else ""
+        )
+        lo_block = f"Target LO: {lo_line_text}\n" if lo_line_text else ""
+        summary_block = f"Lesson summary: {topic_summary}\n" if topic_summary else ""
+        instructor_block = (
+            f"ADDITIONAL INSTRUCTOR INSTRUCTIONS (prioritize within the source slides): {instructor_prompt.strip()}\n"
+            if instructor_prompt and instructor_prompt.strip()
+            else ""
+        )
+        user = (
+            f"Course: {course_title}\n"
+            f"Video topic: {topic_title}\n"
+            f"{summary_block}{lo_block}{instructor_block}"
+            f"Source slide range: page {page_from} to page {page_to}\n"
+            f"Other modules in the same deck (do NOT reference 'previous lesson'/'next part' to them):\n{neighbor_block}\n"
+            f"{sparse_note}\n"
+            "SOURCE SLIDE CONTENT:\n"
+            f"{_format_slide_pages(pages)}\n\n"
+            "SCRIPT REQUIREMENTS (target duration 1.5–4 minutes):\n"
+            f"1. Create **{min_scenes} to {max_scenes} scenes** (`scenes`), scaled naturally to the source content.\n"
+            "2. PEDAGOGICAL FLOW & SCENE `role`:\n"
+            "   - Assign each scene one valid `role` in (`hook`, `predict`, `reveal`, `explain`, `recap`):\n"
+            "     * `hook` (first scene): engaging scenario or curiosity question (skip administrative cover details).\n"
+            "     * `predict` (mid-lesson active recall): prompt learners to predict the next step and attach a `checkpoint`.\n"
+            "     * `reveal`: show the key algorithmic or data-flow transition (set `manim_template` only if matching the catalog below).\n"
+            "     * `explain`: briefly clarify why the result or formula works.\n"
+            "     * `recap` (final scene): distill 1 core takeaway connecting smoothly to the follow-up quiz.\n"
+            "3. Each scene must contain:\n"
+            f"   - `slide_page`: integer in [{page_from}, {page_to}].\n"
+            "   - `role`: one of `hook`, `predict`, `reveal`, `explain`, `recap`.\n"
+            "   - `title`: concise English title (<= 80 chars).\n"
+            "   - `bullets`: 1 to 4 concise English keywords/phrases (<= 10 words each; keep narration details out of bullets).\n"
+            f"   - `narration`: natural conversational English using second-person ('we', 'you', 'let's see'), short clear sentences, "
+            f"**STRICTLY {min_words} to {max_words} words per scene**, no Markdown (`**`, `` ` ``, `#`), no emoji, no URL.\n"
+            "   - `manim_template`: ONLY fill if the scene matches a template below; otherwise `null`:\n"
+            f"{format_template_catalog_for_prompt()}\n"
+            "4. LANGUAGE RULES:\n"
+            "   - **Write 100% in natural conversational English** for ALL `title`, `bullets`, `narration`, and `checkpoint` fields (`question`, `options`, `explanation`).\n"
+            "   - Even if the source slides are in Vietnamese, faithfully translate them into clear English without adding new facts or metrics.\n"
+            "5. GROUNDING RULES (POLICY B):\n"
+            "   - ALLOWED: brief pedagogical framing, 'we'/'you' phrasing, rhetorical questions, and faithful Vietnamese-to-English translation.\n"
+            "   - FORBIDDEN: adding numbers/versions/percentages, new libraries/APIs/commands, unsupported factual claims, or cross-lesson references ('previous lesson', 'next video').\n"
+            "6. IN-VIDEO PREDICTION CHECKPOINT (`checkpoint` - ungraded):\n"
+            "   - Pick **1 to 2 mid-lesson scenes** (prefer `role='predict'`; avoid first/last scene when >= 3 scenes) to attach a `checkpoint`.\n"
+            "   - Set `\"checkpoint\": null` on all other scenes.\n"
+            "   - Schema: `{\"question\":\"...\",\"options\":[\"...\",\"...\",\"...\"],\"correct_index\":0,\"explanation\":\"...\"}` (3–4 distinct English options, 1–2 sentence grounded explanation).\n\n"
+            "Return STRICT JSON:\n"
+            '{"scenes":[{"role":"hook","title":"...","slide_page":1,"bullets":["..."],"narration":"...","manim_template":null,"checkpoint":null}]}'
+        )
+        return Prompt(
+            name="micro_video_script_generation",
+            system=json_system(
+                "You are an English-speaking university lecturer creating a concise, strictly grounded micro-video script in 100% natural English from slide pages."
+            ),
+            user=user,
+        )
+
     neighbor_block = (
         "\n".join(f"- {t}" for t in neighbor_topics)
         if neighbor_topics
@@ -199,7 +268,9 @@ def video_script_verification(
     page_to: int,
     pages: Sequence[dict[str, Any]],
     scenes: Sequence[Any],
+    language: str = "vi",
 ) -> Prompt:
+    is_en = str(language or "vi").strip().lower().startswith("en")
     rendered_scenes: list[str] = []
     for idx, scene in enumerate(scenes):
         cp_obj = getattr(scene, "checkpoint", None)
@@ -216,6 +287,32 @@ def video_script_verification(
             f"{cp_line}"
         )
     scenes_block = "\n\n".join(rendered_scenes)
+
+    if is_en:
+        user = (
+            f"Valid source page range: pages {page_from}..{page_to}.\n\n"
+            "SOURCE SLIDE CONTENT:\n"
+            f"{_format_slide_pages(pages)}\n\n"
+            "SCENES TO VERIFY:\n"
+            f"{scenes_block}\n\n"
+            "VERIFICATION CRITERIA:\n"
+            "- ALLOWED: introductory questions, brief pedagogical framing, restoring missing OCR diacritics, and faithful translation from Vietnamese source slides into English without adding new facts.\n"
+            "- Mark `contradicted` or `not_enough_evidence` (with a concise English `reason`) ONLY if a scene:\n"
+            "  1. Adds numbers, percentages, versions, or dates absent from the slides.\n"
+            "  2. Introduces new proper nouns, APIs, libraries, or technical concepts absent from the slides.\n"
+            "  3. Makes factual claims or concrete examples unsupported by the slides.\n"
+            "  4. Uses an invalid `slide_page` or references 'previous lesson'/'next video'/'previous chapter'.\n"
+            "- Do NOT reject solely due to word count if the content is faithfully grounded.\n\n"
+            "Return STRICT JSON evaluating EVERY scene index:\n"
+            '{"verdicts":[{"scene_index":0,"verdict":"supported|contradicted|not_enough_evidence","reason":"..."}]}'
+        )
+        return Prompt(
+            name="micro_video_script_verification",
+            system=json_system(
+                "You are a strict fact-checking verifier checking English lecture video scenes against source slides (Vietnamese-to-English faithful translation is allowed)."
+            ),
+            user=user,
+        )
 
     user = (
         f"Dải trang nguồn hợp lệ: trang {page_from}..{page_to}.\n\n"
@@ -253,7 +350,32 @@ def video_script_regeneration(
     reason: str,
     min_words: int = 30,
     max_words: int = 110,
+    language: str = "vi",
 ) -> Prompt:
+    is_en = str(language or "vi").strip().lower().startswith("en")
+    if is_en:
+        user = (
+            f"Topic: {topic_title} (pages {page_from}..{page_to})\n\n"
+            "SOURCE SLIDE CONTENT:\n"
+            f"{_format_slide_pages(pages)}\n\n"
+            f"SCENE TO REVISE:\n{json.dumps(scene.model_dump(), ensure_ascii=False)}\n\n"
+            f"REJECTION REASON:\n{reason}\n\n"
+            "REVISION REQUIREMENTS:\n"
+            f"- Keep `slide_page` within [{page_from}, {page_to}].\n"
+            "- At most 4 concise English items in `bullets`.\n"
+            f"- Write ALL fields (`title`, `bullets`, `narration`, `checkpoint`) in **100% natural English**; `narration` must be **{min_words} to {max_words} words**, no Markdown, no URL.\n"
+            "- Remove any numbers/proper nouns/claims absent from the slides and avoid referencing 'previous lesson'/'next video'.\n"
+            "- Preserve `role`, `manim_template`, or `checkpoint` if valid (use `null` otherwise).\n\n"
+            "Return STRICT JSON for ONE scene:\n"
+            '{"role":"explain","title":"...","slide_page":1,"bullets":["..."],"narration":"...","manim_template":null,"checkpoint":null}'
+        )
+        return Prompt(
+            name="micro_video_script_regeneration",
+            system=json_system(
+                "You are revising a single English lecture video scene to be strictly faithful to the source slides."
+            ),
+            user=user,
+        )
     user = (
         f"Chủ đề: {topic_title} (trang {page_from}..{page_to})\n\n"
         "NỘI DUNG SLIDE NGUỒN:\n"

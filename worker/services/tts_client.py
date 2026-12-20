@@ -16,6 +16,14 @@ from worker.services.micro_content_subtitles import SubtitleCue
 logger = get_logger(__name__)
 
 
+def language_from_voice(voice: str | None) -> str:
+    """Suy luận mã ngôn ngữ ('en' hoặc 'vi') từ định danh giọng đọc Edge-TTS."""
+    raw = str(voice or "").strip().lower()
+    if raw == "en" or raw.startswith("en-") or raw.startswith("en_"):
+        return "en"
+    return "vi"
+
+
 @dataclass(frozen=True)
 class SynthesisResult:
     duration_seconds: float

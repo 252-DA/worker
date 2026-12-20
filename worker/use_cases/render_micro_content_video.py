@@ -36,7 +36,7 @@ from worker.services.micro_content_subtitles import (
 )
 from worker.services.result_publisher import MICRO_CONTENT_VIDEO_RESULT, make_result_id
 from worker.services.slide_generator import SlideGenerator, render_pdf_slide_page
-from worker.services.tts_client import TtsClient, get_default_tts_client
+from worker.services.tts_client import TtsClient, get_default_tts_client, language_from_voice
 from worker.services.video_composer import SceneMedia, VideoComposer
 from worker.services.visual_style import normalize_theme
 
@@ -223,6 +223,7 @@ class RenderMicroContentVideoUseCase:
                     bullets = scene.get("bullets", [])
                     narration = scene.get("narration") or title
                     voice = scene.get("voice") or script_voice
+                    scene_lang = language_from_voice(voice)
                     slide_page = _scene_slide_page(scene)
                     visual_mode = str(scene.get("visual_mode") or "SLIDE_STATIC").upper()
                     custom_clip_path = scene.get("video_clip_path") or scene.get("manim_clip_path")
@@ -280,6 +281,10 @@ class RenderMicroContentVideoUseCase:
                         and scene.get("sync_steps") is not False
                         and (effective_template_params or {}).get("sync_steps", True) is not False
                     )
+                    if qualifies_template_sync:
+                        if effective_template_params is None:
+                            effective_template_params = {}
+                        effective_template_params["language"] = scene_lang
                     step_plan = (
                         build_template_step_plan(template_key or str(template_name or ""), effective_template_params)
                         if qualifies_template_sync
@@ -326,7 +331,7 @@ class RenderMicroContentVideoUseCase:
                                 }
                             )
                     else:
-                        tts_text = normalize_for_tts(narration) or narration
+                        tts_text = normalize_for_tts(narration, lang=scene_lang) or narration
                         tts_rate = str(scene.get("tts_rate") or "+0%")
                         if use_cue_tts:
                             cue_kwargs: dict[str, Any] = {
@@ -407,6 +412,7 @@ class RenderMicroContentVideoUseCase:
                             req_params = dict(effective_template_params) if effective_template_params is not None else {}
                             req_params.setdefault("theme", scene_theme)
                             req_params.setdefault("fast_forward", True)
+                            req_params["language"] = scene_lang
                             gen_req = ManimGenerationRequest(
                                 title=title,
                                 narration=narration,
@@ -417,6 +423,7 @@ class RenderMicroContentVideoUseCase:
                                 template_params=req_params if (effective_template_params is not None or visual_mode == "MANIM_TEMPLATE") else None,
                                 custom_source_code=scene.get("manim_source_code"),
                                 course_id=request.course_id,
+                                language=scene_lang,
                             )
                             gen_res = await self.manim_generator.generate_scene_clip(
                                 gen_req, local_gen_clip

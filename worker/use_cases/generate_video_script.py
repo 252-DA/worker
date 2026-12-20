@@ -31,6 +31,7 @@ from worker.llm_role import LlmRole
 from worker.prompts import micro_content as prompts
 from worker.prompts._common import lo_line
 from worker.services.manim_generator import TEMPLATE_REGISTRY
+from worker.services.tts_client import language_from_voice
 from worker.use_cases._chunk_text import (
     filter_chunks_in_page_range,
     format_page_chunks_text,
@@ -92,7 +93,9 @@ def _compute_script_bounds(pages: list[dict[str, Any]], *, low_text: bool) -> _S
     )
 
 _CROSS_REF_PATTERN = re.compile(
-    r"\b(bài trước|video trước|phần trước|chương trước|bài sau|video sau|chương sau|video tiếp theo)\b",
+    r"\b(bài trước|video trước|phần trước|chương trước|bài sau|video sau|chương sau|video tiếp theo|"
+    r"previous lesson|previous video|previous chapter|previous section|"
+    r"next lesson|next video|next chapter|next section)\b",
     re.IGNORECASE,
 )
 
@@ -380,6 +383,7 @@ class GenerateVideoScriptUseCase:
         topic_title = request.topic_title.strip() or f"Nội dung trang {page_from}–{page_to}"
         course_title = resolve_course_title(self._metadata_store, request.course_id)
         bounds = _compute_script_bounds(pages, low_text=request.low_text)
+        lang = language_from_voice(request.voice)
 
         gen_prompt = prompts.video_script_generation(
             course_title=course_title,
@@ -396,6 +400,7 @@ class GenerateVideoScriptUseCase:
             max_scenes=bounds.max_scenes,
             min_words=bounds.min_words,
             max_words=bounds.max_words,
+            language=lang,
         )
         started = time.monotonic()
         usage = _UsageAccumulator()
@@ -442,6 +447,7 @@ class GenerateVideoScriptUseCase:
                 scenes=raw_scenes,
                 trace_id=trace_id,
                 course_id=request.course_id,
+                language=lang,
             )
             if llm_verdicts is None:
                 # Judge LLM lỗi nhưng lỗi code (quá ngắn/quá dài/sai trang) vẫn cần sửa.
@@ -563,12 +569,14 @@ class GenerateVideoScriptUseCase:
         scenes: list[_GeneratedScene],
         trace_id: str,
         course_id: str,
+        language: str = "vi",
     ) -> list[_SceneVerdict] | None:
         prompt = prompts.video_script_verification(
             page_from=page_from,
             page_to=page_to,
             pages=pages,
             scenes=scenes,
+            language=language,
         )
         started = time.monotonic()
         usage = _UsageAccumulator()
@@ -611,6 +619,7 @@ class GenerateVideoScriptUseCase:
         course_id: str,
         min_words: int = MIN_NARRATION_WORDS,
         max_words: int = MAX_NARRATION_WORDS,
+        language: str = "vi",
     ) -> _GeneratedScene | None:
         prompt = prompts.video_script_regeneration(
             topic_title=topic_title,
@@ -621,6 +630,7 @@ class GenerateVideoScriptUseCase:
             reason=reason,
             min_words=min_words,
             max_words=max_words,
+            language=language,
         )
         started = time.monotonic()
         usage = _UsageAccumulator()

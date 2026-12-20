@@ -21,8 +21,8 @@ def format_vtt_timestamp(ms: int) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
 
 
-def normalize_for_tts(text: str) -> str:
-    """Chuẩn hoá văn bản đọc cho TTS: bỏ Markdown/URL và mở rộng ký hiệu viết tắt phổ biến."""
+def normalize_for_tts(text: str, lang: str = "vi") -> str:
+    """Chuẩn hoá văn bản đọc cho TTS ('vi' hoặc 'en'): bỏ Markdown/URL và mở rộng ký hiệu phổ biến."""
     cleaned = (text or "").strip()
     if not cleaned:
         return ""
@@ -30,6 +30,35 @@ def normalize_for_tts(text: str) -> str:
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
     cleaned = re.sub(r"[*_~#>]+", " ", cleaned)
     cleaned = re.sub(r"\[\d+(?:,\s*\d+)*\]", " ", cleaned)
+    is_en = str(lang or "vi").strip().lower().startswith("en")
+    if is_en:
+        cleaned = re.sub(r"(\d+)\s*%", r"\1 percent", cleaned)
+        cleaned = cleaned.replace("&", " and ")
+        replacements = [
+            (r"->|→", " leads to "),
+            (r"<-|←", " comes from "),
+            (r"=>|⇒", " implies "),
+            (r"<=>|⇔", " is equivalent to "),
+            (r">=", " greater than or equal to "),
+            (r"<=", " less than or equal to "),
+            (r"!=", " not equal to "),
+            (r"≠", " not equal to "),
+            (r"==", " equals "),
+            (r"=", " equals "),
+            (r"\+", " plus "),
+            (r"\bO\s*\(\s*1\s*\)", "O of 1"),
+            (r"\bO\s*\(\s*N\s+log\s+N\s*\)", "O of N log N"),
+            (r"\bO\s*\(\s*N\s*\^\s*2\s*\)", "O of N squared"),
+            (r"\bO\s*\(\s*N\s*2\s*\)", "O of N squared"),
+            (r"\bO\s*\(\s*N\s*\)", "O of N"),
+            (r"\bO\s*\(\s*log\s+N\s*\)", "O of log N"),
+            (r"\bO\s*\(([^)]+)\)", r"O of \1"),
+            (r"\blog2\s*N\b", "log base 2 of N"),
+        ]
+        for pattern, repl in replacements:
+            cleaned = re.sub(pattern, repl, cleaned, flags=re.IGNORECASE)
+        return re.sub(r"\s+", " ", cleaned).strip()
+
     cleaned = re.sub(r"\b(?:VD|vd|Vd)\s*[:.]", "Ví dụ:", cleaned)
     cleaned = re.sub(r"\bv\.v\.", "vân vân", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"(\d+)\s*%", r"\1 phần trăm", cleaned)

@@ -13,6 +13,7 @@ from threading import Lock, Semaphore, Thread
 from typing import Callable
 
 from document_chunk.shared.logger import get_logger
+from worker.services.tts_client import language_from_voice
 from worker.services.visual_style import normalize_theme
 
 logger = get_logger(__name__)
@@ -126,6 +127,8 @@ def suggest_checkpoint_payload(data: dict) -> tuple[dict, int]:
     mode = str(data.get("mode") or "scene").strip().lower()
     topic = str(data.get("topic") or "").strip()[:160]
     course_id = str(data.get("course_id") or "").strip() or None
+    raw_lang = str(data.get("language") or "").strip().lower()
+    explicit_lang = ("en" if raw_lang.startswith("en") else "vi") if raw_lang else None
 
     if mode == "scene":
         scene = data.get("scene")
@@ -136,12 +139,14 @@ def suggest_checkpoint_payload(data: dict) -> tuple[dict, int]:
         except (TypeError, ValueError):
             scene_index = 0
         prefer_llm = bool(data.get("prefer_llm", False))
+        lang = explicit_lang or language_from_voice(data.get("voice") or scene.get("voice"))
 
         visual_mode = str(scene.get("visual_mode") or "SLIDE_STATIC").strip().upper()
         if visual_mode == "MANIM_TEMPLATE" and not prefer_llm:
             tpl_cp = build_template_checkpoint(
                 scene.get("manim_template"),
                 scene.get("manim_params") if isinstance(scene.get("manim_params"), dict) else None,
+                language=lang,
             )
             if tpl_cp is not None:
                 return (
@@ -168,6 +173,7 @@ def suggest_checkpoint_payload(data: dict) -> tuple[dict, int]:
                 llm_provider=llm_provider,
                 course_id=course_id,
                 prefer_llm=prefer_llm,
+                language=lang,
             )
             return ({"scene_index": scene_index, "checkpoint": cp, "source": source}, 200)
         except ValueError as exc:
@@ -188,6 +194,7 @@ def suggest_checkpoint_payload(data: dict) -> tuple[dict, int]:
         if len(clean_scenes) <= 1:
             return ({"checkpoints": []}, 200)
 
+        lang = explicit_lang or language_from_voice(data.get("voice") or clean_scenes[0].get("voice"))
         candidate_indices = [0] if len(clean_scenes) == 2 else list(range(1, len(clean_scenes) - 1))
         needs_llm = any(
             str(clean_scenes[i].get("visual_mode") or "SLIDE_STATIC").strip().upper() != "MANIM_TEMPLATE"
@@ -205,6 +212,7 @@ def suggest_checkpoint_payload(data: dict) -> tuple[dict, int]:
                 metadata_store=metadata_store,
                 llm_provider=llm_provider,
                 course_id=course_id,
+                language=lang,
             )
             return ({"checkpoints": checkpoints}, 200)
         except ValueError as exc:
@@ -286,12 +294,17 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
         if (visual_mode == "MANIM_AUTO" and no_cache)
         else (str(data.get("manim_source_code") or "").strip() or None)
     )
+    raw_lang = str(data.get("language") or "").strip().lower()
+    lang = ("en" if raw_lang.startswith("en") else "vi") if raw_lang else language_from_voice(data.get("voice"))
     course_id = str(data.get("course_id") or "").strip() or None
 
     if visual_mode == "MANIM_CUSTOM" and not custom_source_code:
         return ({"error": "Vui lòng nhập mã nguồn Python Manim trước khi xem trước."}, 400)
-    if visual_mode == "MANIM_TEMPLATE" and not template_name:
-        template_name = "insertion_sort"
+    if visual_mode == "MANIM_TEMPLATE":
+        if not template_name:
+            template_name = "insertion_sort"
+        template_params = dict(template_params or {})
+        template_params["language"] = lang
 
     # Kiểm tra bộ nhớ đệm RAM & đĩa cho chế độ tất định (TEMPLATE, CUSTOM, hoặc AUTO đã khóa mã nguồn).
     # Lưu ý: với MANIM_TEMPLATE, không đưa tiêu đề slide (title) vào khóa cache để đổi tên cảnh
@@ -305,6 +318,7 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
         cache_obj: dict = {
             "v": 4,
             "visual_mode": visual_mode,
+            "language": lang,
         }
         if visual_mode == "MANIM_TEMPLATE":
             norm_params = dict(template_params or {})
@@ -317,6 +331,7 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
                     norm_params["pace"] = 1.0
             norm_params["theme"] = normalize_theme(norm_params.get("theme"))
             norm_params["fast_forward"] = bool(norm_params.get("fast_forward", True))
+            norm_params["language"] = lang
             cache_obj["template_name"] = template_name
             cache_obj["template_params"] = norm_params
         else:
@@ -359,6 +374,7 @@ def render_manim_preview_payload(data: dict) -> tuple[dict, int]:
         resolution=(640, 360),
         fps=12,
         course_id=course_id,
+        language=lang,
     )
 
     need_llm = visual_mode == "MANIM_AUTO" and not custom_source_code
