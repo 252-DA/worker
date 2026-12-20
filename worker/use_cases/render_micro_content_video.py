@@ -131,6 +131,27 @@ def _is_pdf_document(key: str | None, mime: str | None) -> bool:
     return key.lower().endswith(".pdf")
 
 
+def _summarize_fallback_reasons(fallbacks: list[dict[str, Any]], total_scenes: int) -> str | None:
+    """Gộp các thông báo fallback trùng nhau và gắn số cảnh áp dụng (tránh lặp N lần)."""
+    if not fallbacks:
+        return None
+    counts: dict[str, int] = {}
+    order: list[str] = []
+    for item in fallbacks:
+        reason = str(item.get("reason") or "").strip()
+        if not reason:
+            continue
+        if reason not in counts:
+            counts[reason] = 0
+            order.append(reason)
+        counts[reason] += 1
+    parts = [
+        f"{reason} ({counts[reason]}/{total_scenes} cảnh)" if counts[reason] > 1 else reason
+        for reason in order
+    ]
+    return "; ".join(parts) if parts else None
+
+
 def _scenes_of(script: Any) -> tuple[list[dict], str]:
     if not script or not isinstance(script, dict):
         raise InvalidRenderRequest("No valid script found for this render request")
@@ -531,7 +552,7 @@ class RenderMicroContentVideoUseCase:
                 size_bytes = os.path.getsize(final_mp4_path)
 
             fallback_used = len(fallbacks) > 0
-            fallback_reason = "; ".join(f["reason"] for f in fallbacks) if fallbacks else None
+            fallback_reason = _summarize_fallback_reasons(fallbacks, total_scenes)
 
             response = RenderMicroContentVideoResponse(
                 micro_content_id=request.micro_content_id,

@@ -26,9 +26,9 @@ def normalize_for_tts(text: str, lang: str = "vi") -> str:
     cleaned = (text or "").strip()
     if not cleaned:
         return ""
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\ufeff]", "", cleaned)
     cleaned = re.sub(r"https?://\S+", " ", cleaned)
     cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
-    cleaned = re.sub(r"[*_~#>]+", " ", cleaned)
     cleaned = re.sub(r"\[\d+(?:,\s*\d+)*\]", " ", cleaned)
     is_en = str(lang or "vi").strip().lower().startswith("en")
     if is_en:
@@ -45,6 +45,8 @@ def normalize_for_tts(text: str, lang: str = "vi") -> str:
             (r"≠", " not equal to "),
             (r"==", " equals "),
             (r"=", " equals "),
+            (r"<", " less than "),
+            (r">", " greater than "),
             (r"\+", " plus "),
             (r"\bO\s*\(\s*1\s*\)", "O of 1"),
             (r"\bO\s*\(\s*N\s+log\s+N\s*\)", "O of N log N"),
@@ -57,14 +59,27 @@ def normalize_for_tts(text: str, lang: str = "vi") -> str:
         ]
         for pattern, repl in replacements:
             cleaned = re.sub(pattern, repl, cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"[*_~#]+", " ", cleaned)
         return re.sub(r"\s+", " ", cleaned).strip()
 
+    vi_ops = [
+        (r"->|→", " dẫn đến "),
+        (r"=>|⇒", " suy ra "),
+        (r">=", " lớn hơn hoặc bằng "),
+        (r"<=", " nhỏ hơn hoặc bằng "),
+        (r"!=|≠", " khác "),
+        (r"==", " bằng "),
+        (r"<", " nhỏ hơn "),
+        (r">", " lớn hơn "),
+    ]
+    for pattern, repl in vi_ops:
+        cleaned = re.sub(pattern, repl, cleaned)
+    cleaned = re.sub(r"[*_~#]+", " ", cleaned)
     cleaned = re.sub(r"\b(?:VD|vd|Vd)\s*[:.]", "Ví dụ:", cleaned)
     cleaned = re.sub(r"\bv\.v\.", "vân vân", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"(\d+)\s*%", r"\1 phần trăm", cleaned)
     cleaned = cleaned.replace("&", " và ")
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _split_sentences(text: str) -> list[str]:

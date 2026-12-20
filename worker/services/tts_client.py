@@ -40,6 +40,13 @@ class TtsClient(ABC):
         pass
 
 
+def _sanitize_edge_text(text: str) -> str:
+    """Loại ký tự điều khiển/zero-width và dấu góc để tránh lỗi SSML/NoAudioReceived từ Edge TTS."""
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\ufeff]", "", text or "")
+    cleaned = cleaned.replace("<", " ").replace(">", " ")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _sanitize_tts_rate(rate: str | None) -> str:
     """Chuẩn hóa tốc độ đọc Edge TTS dạng '+0%', '-8%', '+10%' trong biên [-25%, +25%]."""
     raw = str(rate or "+0%").strip()
@@ -215,7 +222,7 @@ class EdgeTtsClient(TtsClient):
         voice: str = "vi-VN-HoaiMyNeural",
         rate: str = "+0%",
     ) -> SynthesisResult:
-        clean_text = text.strip()
+        clean_text = _sanitize_edge_text(text)
         if not clean_text:
             clean_text = "Nội dung bài giảng."
         safe_rate = _sanitize_tts_rate(rate)
@@ -225,43 +232,73 @@ class EdgeTtsClient(TtsClient):
         try:
             import edge_tts  # type: ignore
 
-            # Danh sách giọng ưu tiên: giọng chính -> giọng phụ
+            # Danh sách giọng ưu tiên: giọng chính -> giọng phụ cùng ngôn ngữ
             candidate_voices = [voice]
             if voice == "vi-VN-HoaiMyNeural":
                 candidate_voices.append("vi-VN-NamMinhNeural")
             elif voice == "vi-VN-NamMinhNeural":
                 candidate_voices.append("vi-VN-HoaiMyNeural")
+            elif voice == "en-US-AriaNeural":
+                candidate_voices.append("en-US-GuyNeural")
+            elif voice == "en-US-GuyNeural":
+                candidate_voices.append("en-US-AriaNeural")
+            elif voice == "en-GB-SoniaNeural":
+                candidate_voices.append("en-US-AriaNeural")
 
             last_error: Exception | None = None
             for v in candidate_voices:
                 for attempt in range(1, self._max_retries_per_voice + 1):
                     try:
-                        communicate = edge_tts.Communicate(
-                            clean_text,
-                            v,
-                            rate=safe_rate,
-                            boundary="SentenceBoundary",
-                        )
+                        if attempt >= 2:
+                            await asyncio.sleep(0.6 * (attempt - 1))
+                        boundary_mode = "SentenceBoundary" if attempt == 1 else "WordBoundary"
+                        use_chunked = attempt >= 2 and len(clean_text) > 220
                         audio_buf = bytearray()
                         cues: list[SubtitleCue] = []
-                        async for chunk in communicate.stream():
-                            ctype = chunk.get("type")
-                            if ctype == "audio":
-                                data = chunk.get("data")
-                                if data:
-                                    audio_buf.extend(data)
-                            elif ctype in ("SentenceBoundary", "WordBoundary"):
-                                offset_ms = round(float(chunk.get("offset", 0)) / 10_000)
-                                dur_ms = round(float(chunk.get("duration", 0)) / 10_000)
-                                cue_text = str(chunk.get("text") or "").strip()
-                                if cue_text:
-                                    cues.append(
-                                        SubtitleCue(
-                                            start_ms=max(0, offset_ms),
-                                            end_ms=max(offset_ms + 50, offset_ms + dur_ms),
-                                            text=cue_text,
+
+                        if use_chunked:
+                            parts = _split_tts_chunks(clean_text, max_chars=220)
+                            for part in parts:
+                                comm = edge_tts.Communicate(
+                                    part,
+                                    v,
+                                    rate=safe_rate,
+                                    boundary=boundary_mode,
+                                )
+                                part_buf = bytearray()
+                                async for chunk in comm.stream():
+                                    if chunk.get("type") == "audio":
+                                        data = chunk.get("data")
+                                        if data:
+                                            part_buf.extend(data)
+                                if not part_buf:
+                                    raise RuntimeError("Edge TTS returned empty audio stream")
+                                audio_buf.extend(part_buf)
+                        else:
+                            communicate = edge_tts.Communicate(
+                                clean_text,
+                                v,
+                                rate=safe_rate,
+                                boundary=boundary_mode,
+                            )
+                            async for chunk in communicate.stream():
+                                ctype = chunk.get("type")
+                                if ctype == "audio":
+                                    data = chunk.get("data")
+                                    if data:
+                                        audio_buf.extend(data)
+                                elif ctype in ("SentenceBoundary", "WordBoundary"):
+                                    offset_ms = round(float(chunk.get("offset", 0)) / 10_000)
+                                    dur_ms = round(float(chunk.get("duration", 0)) / 10_000)
+                                    cue_text = str(chunk.get("text") or "").strip()
+                                    if cue_text:
+                                        cues.append(
+                                            SubtitleCue(
+                                                start_ms=max(0, offset_ms),
+                                                end_ms=max(offset_ms + 50, offset_ms + dur_ms),
+                                                text=cue_text,
+                                            )
                                         )
-                                    )
 
                         if not audio_buf:
                             raise RuntimeError("Edge TTS returned empty audio stream")
@@ -278,6 +315,8 @@ class EdgeTtsClient(TtsClient):
                             path=output_path,
                             voice=v,
                             attempt=attempt,
+                            boundary=boundary_mode,
+                            chunked=use_chunked,
                             duration=duration,
                             cues=len(cues),
                         )
@@ -290,8 +329,6 @@ class EdgeTtsClient(TtsClient):
                             attempt=attempt,
                             error=str(voice_err),
                         )
-                        if attempt < self._max_retries_per_voice:
-                            await asyncio.sleep(0.35 * attempt)
 
             if self._allow_google_fallback:
                 lang = "en" if voice.lower().startswith("en-") else "vi"
