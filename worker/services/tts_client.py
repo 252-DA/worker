@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import wave
@@ -41,8 +43,9 @@ class TtsClient(ABC):
 
 
 def _sanitize_edge_text(text: str) -> str:
-    """Loại ký tự điều khiển/zero-width và dấu góc để tránh lỗi SSML/NoAudioReceived từ Edge TTS."""
-    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\ufeff]", "", text or "")
+    """Chuẩn hoá NFC và loại ký tự điều khiển/zero-width/dấu góc để tránh lỗi TTS."""
+    normalized = unicodedata.normalize("NFC", text or "")
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\ufeff]", "", normalized)
     cleaned = cleaned.replace("<", " ").replace(">", " ")
     return re.sub(r"\s+", " ", cleaned).strip()
 
@@ -157,13 +160,99 @@ def _fetch_google_tts_mp3(text: str, lang: str = "vi") -> bytes:
                 "Referer": "https://translate.google.com/",
             },
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = resp.read()
-            if data:
-                out.extend(data)
+        last_err: Exception | None = None
+        data = b""
+        for attempt in range(1, 3):
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = resp.read()
+                if data:
+                    break
+                last_err = RuntimeError("Google Translate TTS returned empty chunk")
+            except Exception as exc:
+                last_err = exc
+            if attempt < 2:
+                time.sleep(0.5)
+        if not data:
+            raise RuntimeError(f"Google Translate TTS failed for chunk: {last_err}")
+        out.extend(data)
     if not out:
         raise RuntimeError("Google Translate TTS returned empty audio")
     return bytes(out)
+
+
+async def _measure_audio_duration(audio_path: str, fallback_duration: float) -> float:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe",
+            "-i", audio_path,
+            "-show_entries", "format=duration",
+            "-v", "quiet",
+            "-of", "csv=p=0",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _ = await proc.communicate()
+        if proc.returncode == 0:
+            val = float(stdout.decode().strip())
+            if val > 0:
+                return round(val, 2)
+    except Exception:
+        pass
+    return fallback_duration
+
+
+class GoogleTranslateTtsClient(TtsClient):
+    """Dùng Google Translate TTS làm giọng chính (ổn định trên IP cloud AWS, đồng nhất giọng toàn video)."""
+
+    async def synthesize_with_cues(
+        self,
+        text: str,
+        output_path: str,
+        voice: str = "vi-VN-HoaiMyNeural",
+        rate: str = "+0%",
+    ) -> SynthesisResult:
+        _ = rate
+        lang = language_from_voice(voice)
+        clean_text = _sanitize_edge_text(text)
+        if not clean_text:
+            clean_text = "Lesson content." if lang == "en" else "Nội dung bài giảng."
+
+        out_dir = os.path.dirname(output_path)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+
+        mp3_bytes = await asyncio.to_thread(_fetch_google_tts_mp3, clean_text, lang)
+        with open(output_path, "wb") as f:
+            f.write(mp3_bytes)
+
+        words = clean_text.split()
+        fallback_duration = max(2.0, len(words) * 0.38)
+        duration = await _measure_audio_duration(output_path, fallback_duration)
+        logger.info(
+            "google_tts.synthesized",
+            path=output_path,
+            voice=voice,
+            lang=lang,
+            duration=duration,
+        )
+        return SynthesisResult(
+            duration_seconds=duration,
+            cues=[],
+            provider="google_translate_tts",
+            fallback_used=False,
+            fallback_reason=None,
+        )
+
+    async def synthesize(
+        self,
+        text: str,
+        output_path: str,
+        voice: str = "vi-VN-HoaiMyNeural",
+        rate: str = "+0%",
+    ) -> float:
+        result = await self.synthesize_with_cues(text, output_path, voice=voice, rate=rate)
+        return result.duration_seconds
 
 
 class EdgeTtsClient(TtsClient):
@@ -259,20 +348,32 @@ class EdgeTtsClient(TtsClient):
                         if use_chunked:
                             parts = _split_tts_chunks(clean_text, max_chars=220)
                             for part in parts:
-                                comm = edge_tts.Communicate(
-                                    part,
-                                    v,
-                                    rate=safe_rate,
-                                    boundary=boundary_mode,
-                                )
                                 part_buf = bytearray()
-                                async for chunk in comm.stream():
-                                    if chunk.get("type") == "audio":
-                                        data = chunk.get("data")
-                                        if data:
-                                            part_buf.extend(data)
+                                part_err: Exception | None = None
+                                for part_try in range(1, 3):
+                                    if part_try > 1:
+                                        await asyncio.sleep(0.5)
+                                    try:
+                                        comm = edge_tts.Communicate(
+                                            part,
+                                            v,
+                                            rate=safe_rate,
+                                            boundary=boundary_mode,
+                                        )
+                                        part_buf = bytearray()
+                                        async for chunk in comm.stream():
+                                            if chunk.get("type") == "audio":
+                                                data = chunk.get("data")
+                                                if data:
+                                                    part_buf.extend(data)
+                                        if part_buf:
+                                            part_err = None
+                                            break
+                                        part_err = RuntimeError("Edge TTS returned empty audio stream")
+                                    except Exception as exc:
+                                        part_err = exc
                                 if not part_buf:
-                                    raise RuntimeError("Edge TTS returned empty audio stream")
+                                    raise part_err or RuntimeError("Edge TTS returned empty audio stream")
                                 audio_buf.extend(part_buf)
                         else:
                             communicate = edge_tts.Communicate(
@@ -389,4 +490,7 @@ class EdgeTtsClient(TtsClient):
 
 
 def get_default_tts_client() -> TtsClient:
+    provider = os.getenv("MICRO_CONTENT_TTS_PROVIDER", "edge").strip().lower()
+    if provider in ("google", "gtts", "google_translate_tts"):
+        return GoogleTranslateTtsClient()
     return EdgeTtsClient()
